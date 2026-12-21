@@ -1,0 +1,19 @@
+name: fos CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Run unit and 6-microservice integration tests
+        run: go test -race -v ./...
+      - name: Build all 6 microservices
+        run: make build

@@ -1,0 +1,792 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/youyou-myheart/fos/internal/iam"
+	"github.com/youyou-myheart/fos/internal/meta"
+	"github.com/youyou-myheart/fos/internal/metrics"
+	"github.com/youyou-myheart/fos/pkg/storage"
+)
+
+type Config struct {
+	MetaURL string
+	DataURL string
+	IAMURL  string
+}
+
+// Service implements the stateless fos-gateway S3-compatible REST microservice.
+type Service struct {
+	metaURL string
+	dataURL string
+	iamURL  string
+	client  *http.Client
+	metrics *metrics.Registry
+}
+
+func New(cfg Config) *Service {
+	return &Service{
+		metaURL: strings.TrimRight(cfg.MetaURL, "/"),
+		dataURL: strings.TrimRight(cfg.DataURL, "/"),
+		iamURL:  strings.TrimRight(cfg.IAMURL, "/"),
+		client:  &http.Client{Timeout: 60 * time.Second},
+		metrics: metrics.New("fos-gateway"),
+	}
+}
+
+func (s *Service) Handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			_, _ = w.Write([]byte(`{"ok":true,"service":"fos-gateway"}` + "\n"))
+			return
+		case "/readyz":
+			_, _ = w.Write([]byte(`{"ready":true}` + "\n"))
+			return
+		case "/metrics":
+			s.metrics.Handler().ServeHTTP(w, r)
+			return
+		}
+		s.metrics.Counter("fos_gateway_requests_total").Add(1)
+		s.handleS3(w, r)
+	})
+}
+
+func (s *Service) verifyAuth(r *http.Request, action, bucket string) (iam.VerifyResponse, bool) {
+	if s.iamURL == "" {
+		return iam.VerifyResponse{Allowed: true, Tenant: "anonymous"}, true
+	}
+	hdrs := make(map[string]string, len(r.Header)+1)
+	hdrs["host"] = r.Host
+	for k, vals := range r.Header {
+		if len(vals) > 0 {
+			hdrs[strings.ToLower(k)] = vals[0]
+		}
+	}
+	payload, _ := json.Marshal(iam.VerifyRequest{
+		Method:        r.Method,
+		Path:          r.URL.EscapedPath(),
+		RawQuery:      r.URL.RawQuery,
+		Headers:       hdrs,
+		Authorization: r.Header.Get("Authorization"),
+		Action:        action,
+		Bucket:        bucket,
+	})
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, s.iamURL+"/v1/auth/verify", bytes.NewReader(payload))
+	if err != nil {
+		return iam.VerifyResponse{Allowed: false, Reason: err.Error()}, false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return iam.VerifyResponse{Allowed: false, Reason: "iam unavailable"}, false
+	}
+	defer resp.Body.Close()
+	var out iam.VerifyResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return iam.VerifyResponse{Allowed: false, Reason: "invalid iam response"}, false
+	}
+	return out, out.Allowed
+}
+
+func actionForMethod(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead:
+		return "read"
+	default:
+		return "write"
+	}
+}
+
+func (s *Service) handleS3(w http.ResponseWriter, r *http.Request) {
+	trimmed := strings.TrimPrefix(r.URL.Path, "/")
+	if trimmed == "" {
+		if _, ok := s.verifyAuth(r, "read", ""); !ok {
+			writeS3Error(w, http.StatusForbidden, "AccessDenied", "Access Denied")
+			return
+		}
+		if r.Method == http.MethodGet {
+			s.handleListBuckets(w, r)
+			return
+		}
+		writeS3Error(w, http.StatusMethodNotAllowed, "MethodNotAllowed", "Method Not Allowed")
+		return
+	}
+
+	parts := strings.SplitN(trimmed, "/", 2)
+	bucket := parts[0]
+	key := ""
+	if len(parts) == 2 {
+		key = parts[1]
+	}
+
+	authResp, ok := s.verifyAuth(r, actionForMethod(r.Method), bucket)
+	if !ok {
+		writeS3Error(w, http.StatusForbidden, "AccessDenied", authResp.Reason)
+		return
+	}
+
+	if key == "" {
+		switch r.Method {
+		case http.MethodPut:
+			s.handleCreateBucket(w, r, bucket, authResp.Tenant)
+		case http.MethodHead:
+			s.handleHeadBucket(w, r, bucket)
+		case http.MethodDelete:
+			s.handleDeleteBucket(w, r, bucket)
+		case http.MethodGet:
+			s.handleListObjectsV2(w, r, bucket)
+		default:
+			writeS3Error(w, http.StatusMethodNotAllowed, "MethodNotAllowed", "Method Not Allowed")
+		}
+		return
+	}
+
+	q := r.URL.Query()
+	switch r.Method {
+	case http.MethodPost:
+		if _, hasUploads := q["uploads"]; hasUploads {
+			s.handleInitMultipart(w, r, bucket, key)
+		} else if uploadID := q.Get("uploadId"); uploadID != "" {
+			s.handleCompleteMultipart(w, r, bucket, key, uploadID)
+		} else {
+			writeS3Error(w, http.StatusBadRequest, "InvalidRequest", "unsupported POST operation")
+		}
+	case http.MethodPut:
+		if uploadID := q.Get("uploadId"); uploadID != "" && q.Get("partNumber") != "" {
+			s.handleUploadPart(w, r, uploadID, q.Get("partNumber"))
+		} else if copySrc := r.Header.Get("X-Amz-Copy-Source"); copySrc != "" {
+			s.handleCopyObject(w, r, bucket, key, copySrc)
+		} else {
+			s.handlePutObject(w, r, bucket, key)
+		}
+	case http.MethodGet:
+		s.handleGetObject(w, r, bucket, key, false)
+	case http.MethodHead:
+		s.handleGetObject(w, r, bucket, key, true)
+	case http.MethodDelete:
+		if uploadID := q.Get("uploadId"); uploadID != "" {
+			s.handleAbortMultipart(w, r, uploadID)
+		} else {
+			s.handleDeleteObject(w, r, bucket, key)
+		}
+	default:
+		writeS3Error(w, http.StatusMethodNotAllowed, "MethodNotAllowed", "Method Not Allowed")
+	}
+}
+
+func (s *Service) handleListBuckets(w http.ResponseWriter, r *http.Request) {
+	req, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, s.metaURL+"/v1/buckets", nil)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		writeS3Error(w, http.StatusBadGateway, "InternalError", err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	var payload struct {
+		Buckets []meta.Bucket `json:"buckets"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&payload)
+
+	type xmlBucket struct {
+		Name         string `xml:"Name"`
+		CreationDate string `xml:"CreationDate"`
+	}
+	type listResult struct {
+		XMLName xml.Name    `xml:"ListAllMyBucketsResult"`
+		Xmlns   string      `xml:"xmlns,attr"`
+		Buckets []xmlBucket `xml:"Buckets>Bucket"`
+	}
+	res := listResult{Xmlns: "http://s3.amazonaws.com/doc/2006-03-01/"}
+	for _, b := range payload.Buckets {
+		res.Buckets = append(res.Buckets, xmlBucket{Name: b.Name, CreationDate: b.CreatedAt})
+	}
+	writeXML(w, http.StatusOK, res)
+}
+
+func (s *Service) handleCreateBucket(w http.ResponseWriter, r *http.Request, bucket, owner string) {
+	req, _ := http.NewRequestWithContext(r.Context(), http.MethodPut, s.metaURL+"/v1/buckets/"+url.PathEscape(bucket), nil)
+	req.Header.Set("X-FOS-Owner", owner)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		writeS3Error(w, http.StatusBadGateway, "InternalError", err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusConflict {
+		writeS3Error(w, http.StatusConflict, "BucketAlreadyOwnedByYou", "Bucket already exists")
+		return
+	}
+	if resp.StatusCode >= 300 {
+		writeS3Error(w, resp.StatusCode, "InvalidBucketName", "Failed to create bucket")
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func (s *Service) handleHeadBucket(w http.ResponseWriter, r *http.Request, bucket string) {
+	req, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, s.metaURL+"/v1/buckets/"+url.PathEscape(bucket), nil)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func (s *Service) handleDeleteBucket(w http.ResponseWriter, r *http.Request, bucket string) {
+	req, _ := http.NewRequestWithContext(r.Context(), http.MethodDelete, s.metaURL+"/v1/buckets/"+url.PathEscape(bucket), nil)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		writeS3Error(w, http.StatusBadGateway, "InternalError", err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		writeS3Error(w, http.StatusNotFound, "NoSuchBucket", "Bucket does not exist")
+		return
+	}
+	if resp.StatusCode == http.StatusConflict {
+		writeS3Error(w, http.StatusConflict, "BucketNotEmpty", "The bucket you tried to delete is not empty")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Service) handleListObjectsV2(w http.ResponseWriter, r *http.Request, bucket string) {
+	q := r.URL.Query()
+	u := fmt.Sprintf("%s/v1/list/%s?prefix=%s&delimiter=%s&continuation-token=%s&max-keys=%s",
+		s.metaURL, url.PathEscape(bucket),
+		url.QueryEscape(q.Get("prefix")),
+		url.QueryEscape(q.Get("delimiter")),
+		url.QueryEscape(q.Get("continuation-token")),
+		url.QueryEscape(q.Get("max-keys")),
+	)
+	req, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, u, nil)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		writeS3Error(w, http.StatusBadGateway, "InternalError", err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		writeS3Error(w, http.StatusNotFound, "NoSuchBucket", "Bucket does not exist")
+		return
+	}
+	var list meta.ListObjectsResponse
+	_ = json.NewDecoder(resp.Body).Decode(&list)
+
+	type xmlContent struct {
+		Key          string `xml:"Key"`
+		LastModified string `xml:"LastModified"`
+		ETag         string `xml:"ETag"`
+		Size         int64  `xml:"Size"`
+		StorageClass string `xml:"StorageClass"`
+	}
+	type xmlPrefix struct {
+		Prefix string `xml:"Prefix"`
+	}
+	type xmlListV2 struct {
+		XMLName               xml.Name     `xml:"ListBucketResult"`
+		Xmlns                 string       `xml:"xmlns,attr"`
+		Name                  string       `xml:"Name"`
+		Prefix                string       `xml:"Prefix"`
+		Delimiter             string       `xml:"Delimiter,omitempty"`
+		KeyCount              int          `xml:"KeyCount"`
+		IsTruncated           bool         `xml:"IsTruncated"`
+		NextContinuationToken string       `xml:"NextContinuationToken,omitempty"`
+		Contents              []xmlContent `xml:"Contents"`
+		CommonPrefixes        []xmlPrefix  `xml:"CommonPrefixes"`
+	}
+	out := xmlListV2{
+		Xmlns:                 "http://s3.amazonaws.com/doc/2006-03-01/",
+		Name:                  bucket,
+		Prefix:                q.Get("prefix"),
+		Delimiter:             q.Get("delimiter"),
+		KeyCount:              len(list.Objects) + len(list.CommonPrefixes),
+		IsTruncated:           list.IsTruncated,
+		NextContinuationToken: list.NextContinuationToken,
+	}
+	for _, o := range list.Objects {
+		out.Contents = append(out.Contents, xmlContent{
+			Key:          o.Key,
+			LastModified: o.LastModified,
+			ETag:         `"` + o.ETag + `"`,
+			Size:         o.Size,
+			StorageClass: o.StorageClass,
+		})
+	}
+	for _, p := range list.CommonPrefixes {
+		out.CommonPrefixes = append(out.CommonPrefixes, xmlPrefix{Prefix: p})
+	}
+	writeXML(w, http.StatusOK, out)
+}
+
+func (s *Service) putBlobToData(ctx context.Context, body io.Reader) (storage.BlobInfo, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.dataURL+"/v1/blobs", body)
+	if err != nil {
+		return storage.BlobInfo{}, err
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return storage.BlobInfo{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(resp.Body)
+		return storage.BlobInfo{}, fmt.Errorf("fos-data put failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	var info storage.BlobInfo
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		return storage.BlobInfo{}, err
+	}
+	return info, nil
+}
+
+func extractUserMeta(h http.Header) map[string]string {
+	var m map[string]string
+	for k, vals := range h {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-amz-meta-") && len(vals) > 0 {
+			if m == nil {
+				m = make(map[string]string)
+			}
+			m[strings.TrimPrefix(lk, "x-amz-meta-")] = vals[0]
+		}
+	}
+	return m
+}
+
+func (s *Service) handlePutObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	info, err := s.putBlobToData(r.Context(), r.Body)
+	if err != nil {
+		writeS3Error(w, http.StatusBadGateway, "InternalError", err.Error())
+		return
+	}
+	ct := r.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	body, _ := json.Marshal(meta.PutObjectRequest{
+		Object: meta.ObjectMeta{
+			Bucket:       bucket,
+			Key:          key,
+			Size:         info.Size,
+			ETag:         info.ETag,
+			ContentType:  ct,
+			UserMetadata: extractUserMeta(r.Header),
+			Extents: []meta.BlobExtent{
+				{BlobID: info.ID, Offset: 0, Length: info.Size, ETag: info.ETag},
+			},
+		},
+		IfNoneMatch: r.Header.Get("If-None-Match"),
+		IfMatch:     r.Header.Get("If-Match"),
+	})
+	mreq, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, s.metaURL+"/v1/objects", bytes.NewReader(body))
+	mreq.Header.Set("Content-Type", "application/json")
+	mresp, err := s.client.Do(mreq)
+	if err != nil {
+		writeS3Error(w, http.StatusBadGateway, "InternalError", err.Error())
+		return
+	}
+	defer mresp.Body.Close()
+	if mresp.StatusCode == http.StatusNotFound {
+		writeS3Error(w, http.StatusNotFound, "NoSuchBucket", "Bucket does not exist")
+		return
+	}
+	if mresp.StatusCode == http.StatusPreconditionFailed {
+		writeS3Error(w, http.StatusPreconditionFailed, "PreconditionFailed", "At least one precondition failed")
+		return
+	}
+	if mresp.StatusCode >= 300 {
+		writeS3Error(w, mresp.StatusCode, "InternalError", "Metadata commit failed")
+		return
+	}
+	w.Header().Set("ETag", `"`+info.ETag+`"`)
+	w.WriteHeader(http.StatusOK)
+}
+
+func (s *Service) handleCopyObject(w http.ResponseWriter, r *http.Request, dstBucket, dstKey, copySrc string) {
+	decoded, err := url.PathUnescape(strings.TrimPrefix(copySrc, "/"))
+	if err != nil {
+		writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "invalid copy source")
+		return
+	}
+	parts := strings.SplitN(decoded, "/", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "invalid copy source")
+		return
+	}
+	srcObj, code := s.fetchObjectMeta(r.Context(), parts[0], parts[1])
+	if code != http.StatusOK {
+		writeS3Error(w, code, "NoSuchKey", "Source object not found")
+		return
+	}
+	// Copy data into a fresh immutable FStore Blob so deleting source never breaks copy.
+	var fullBuf bytes.Buffer
+	for _, ext := range srcObj.Extents {
+		chunk, rerr := s.readBlobRange(r.Context(), ext.BlobID, ext.Offset, ext.Length)
+		if rerr != nil {
+			writeS3Error(w, http.StatusBadGateway, "InternalError", rerr.Error())
+			return
+		}
+		_, _ = fullBuf.Write(chunk)
+	}
+	info, err := s.putBlobToData(r.Context(), &fullBuf)
+	if err != nil {
+		writeS3Error(w, http.StatusBadGateway, "InternalError", err.Error())
+		return
+	}
+	body, _ := json.Marshal(meta.PutObjectRequest{
+		Object: meta.ObjectMeta{
+			Bucket:       dstBucket,
+			Key:          dstKey,
+			Size:         info.Size,
+			ETag:         info.ETag,
+			ContentType:  srcObj.ContentType,
+			UserMetadata: srcObj.UserMetadata,
+			Extents:      []meta.BlobExtent{{BlobID: info.ID, Offset: 0, Length: info.Size, ETag: info.ETag}},
+		},
+	})
+	mreq, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, s.metaURL+"/v1/objects", bytes.NewReader(body))
+	mreq.Header.Set("Content-Type", "application/json")
+	mresp, err := s.client.Do(mreq)
+	if err != nil || mresp.StatusCode >= 300 {
+		writeS3Error(w, http.StatusBadGateway, "InternalError", "CopyObject metadata commit failed")
+		return
+	}
+	defer mresp.Body.Close()
+	type copyResult struct {
+		XMLName      xml.Name `xml:"CopyObjectResult"`
+		ETag         string   `xml:"ETag"`
+		LastModified string   `xml:"LastModified"`
+	}
+	writeXML(w, http.StatusOK, copyResult{
+		ETag:         `"` + info.ETag + `"`,
+		LastModified: time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *Service) fetchObjectMeta(ctx context.Context, bucket, key string) (meta.ObjectMeta, int) {
+	u := fmt.Sprintf("%s/v1/objects/%s/%s", s.metaURL, url.PathEscape(bucket), key)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return meta.ObjectMeta{}, http.StatusBadGateway
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return meta.ObjectMeta{}, resp.StatusCode
+	}
+	var obj meta.ObjectMeta
+	if err := json.NewDecoder(resp.Body).Decode(&obj); err != nil {
+		return meta.ObjectMeta{}, http.StatusBadGateway
+	}
+	return obj, http.StatusOK
+}
+
+func (s *Service) readBlobRange(ctx context.Context, blobID string, offset, length int64) ([]byte, error) {
+	u := fmt.Sprintf("%s/v1/blobs/%s?offset=%d&length=%d", s.dataURL, url.PathEscape(blobID), offset, length)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("fos-data read blob %s failed: %d", blobID, resp.StatusCode)
+	}
+	return io.ReadAll(resp.Body)
+}
+
+func parseByteRange(hdr string, total int64) (start, end int64, ok bool) {
+	if !strings.HasPrefix(hdr, "bytes=") || total <= 0 {
+		return 0, 0, false
+	}
+	spec := strings.TrimPrefix(hdr, "bytes=")
+	parts := strings.SplitN(spec, "-", 2)
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	if parts[0] == "" {
+		suffix, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil || suffix <= 0 {
+			return 0, 0, false
+		}
+		if suffix > total {
+			suffix = total
+		}
+		return total - suffix, total - 1, true
+	}
+	sVal, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || sVal < 0 || sVal >= total {
+		return 0, 0, false
+	}
+	if parts[1] == "" {
+		return sVal, total - 1, true
+	}
+	eVal, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || eVal < sVal {
+		return 0, 0, false
+	}
+	if eVal >= total {
+		eVal = total - 1
+	}
+	return sVal, eVal, true
+}
+
+func (s *Service) handleGetObject(w http.ResponseWriter, r *http.Request, bucket, key string, headOnly bool) {
+	obj, code := s.fetchObjectMeta(r.Context(), bucket, key)
+	if code == http.StatusNotFound {
+		writeS3Error(w, http.StatusNotFound, "NoSuchKey", "The specified key does not exist")
+		return
+	}
+	if code != http.StatusOK {
+		writeS3Error(w, code, "InternalError", "Failed to fetch object metadata")
+		return
+	}
+
+	w.Header().Set("Content-Type", obj.ContentType)
+	w.Header().Set("ETag", `"`+obj.ETag+`"`)
+	w.Header().Set("Accept-Ranges", "bytes")
+	for k, v := range obj.UserMetadata {
+		w.Header().Set("X-Amz-Meta-"+k, v)
+	}
+
+	if headOnly {
+		w.Header().Set("Content-Length", strconv.FormatInt(obj.Size, 10))
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	start := int64(0)
+	end := obj.Size - 1
+	status := http.StatusOK
+	if rangeHdr := r.Header.Get("Range"); rangeHdr != "" {
+		rs, re, ok := parseByteRange(rangeHdr, obj.Size)
+		if !ok {
+			writeS3Error(w, http.StatusRequestedRangeNotSatisfiable, "InvalidRange", "Invalid byte range")
+			return
+		}
+		start, end = rs, re
+		status = http.StatusPartialContent
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, obj.Size))
+	}
+
+	reqLen := int64(0)
+	if obj.Size > 0 {
+		reqLen = end - start + 1
+	}
+	out := make([]byte, 0, reqLen)
+	var pos int64
+	reqEnd := start + reqLen
+	for _, ext := range obj.Extents {
+		eStart := pos
+		eEnd := pos + ext.Length
+		pos = eEnd
+		if eEnd <= start || eStart >= reqEnd {
+			continue
+		}
+		sliceStart := start - eStart
+		if sliceStart < 0 {
+			sliceStart = 0
+		}
+		sliceEnd := reqEnd - eStart
+		if sliceEnd > ext.Length {
+			sliceEnd = ext.Length
+		}
+		chunk, err := s.readBlobRange(r.Context(), ext.BlobID, ext.Offset+sliceStart, sliceEnd-sliceStart)
+		if err != nil {
+			writeS3Error(w, http.StatusBadGateway, "InternalError", err.Error())
+			return
+		}
+		out = append(out, chunk...)
+	}
+
+	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
+	w.WriteHeader(status)
+	_, _ = w.Write(out)
+}
+
+func (s *Service) handleDeleteObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	u := fmt.Sprintf("%s/v1/objects/%s/%s", s.metaURL, url.PathEscape(bucket), key)
+	req, _ := http.NewRequestWithContext(r.Context(), http.MethodDelete, u, nil)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		writeS3Error(w, http.StatusBadGateway, "InternalError", err.Error())
+		return
+	}
+	_ = resp.Body.Close()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Service) handleInitMultipart(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	ct := r.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"bucket":        bucket,
+		"key":           key,
+		"content_type":  ct,
+		"user_metadata": extractUserMeta(r.Header),
+	})
+	req, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, s.metaURL+"/v1/mpu/init", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.client.Do(req)
+	if err != nil {
+		writeS3Error(w, http.StatusBadGateway, "InternalError", err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		writeS3Error(w, http.StatusNotFound, "NoSuchBucket", "Bucket does not exist")
+		return
+	}
+	var u meta.MultipartUpload
+	_ = json.NewDecoder(resp.Body).Decode(&u)
+	type initResult struct {
+		XMLName  xml.Name `xml:"InitiateMultipartUploadResult"`
+		Xmlns    string   `xml:"xmlns,attr"`
+		Bucket   string   `xml:"Bucket"`
+		Key      string   `xml:"Key"`
+		UploadId string   `xml:"UploadId"`
+	}
+	writeXML(w, http.StatusOK, initResult{
+		Xmlns:    "http://s3.amazonaws.com/doc/2006-03-01/",
+		Bucket:   u.Bucket,
+		Key:      u.Key,
+		UploadId: u.UploadID,
+	})
+}
+
+func (s *Service) handleUploadPart(w http.ResponseWriter, r *http.Request, uploadID, partNumStr string) {
+	partNum, err := strconv.Atoi(partNumStr)
+	if err != nil || partNum < 1 || partNum > 10000 {
+		writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "invalid partNumber")
+		return
+	}
+	info, err := s.putBlobToData(r.Context(), r.Body)
+	if err != nil {
+		writeS3Error(w, http.StatusBadGateway, "InternalError", err.Error())
+		return
+	}
+	payload, _ := json.Marshal(meta.MultipartPart{
+		PartNumber: partNum,
+		BlobID:     info.ID,
+		Size:       info.Size,
+		ETag:       info.ETag,
+	})
+	req, _ := http.NewRequestWithContext(r.Context(), http.MethodPut, s.metaURL+"/v1/mpu/"+url.PathEscape(uploadID)+"/parts", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.client.Do(req)
+	if err != nil {
+		writeS3Error(w, http.StatusBadGateway, "InternalError", err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		writeS3Error(w, http.StatusNotFound, "NoSuchUpload", "Multipart upload not found")
+		return
+	}
+	w.Header().Set("ETag", `"`+info.ETag+`"`)
+	w.WriteHeader(http.StatusOK)
+}
+
+func (s *Service) handleCompleteMultipart(w http.ResponseWriter, r *http.Request, bucket, key, uploadID string) {
+	var xmlReq struct {
+		Parts []struct {
+			PartNumber int    `xml:"PartNumber"`
+			ETag       string `xml:"ETag"`
+		} `xml:"Part"`
+	}
+	_ = xml.NewDecoder(r.Body).Decode(&xmlReq)
+	var metaReq meta.CompleteMultipartRequest
+	for _, p := range xmlReq.Parts {
+		metaReq.Parts = append(metaReq.Parts, struct {
+			PartNumber int    `json:"part_number"`
+			ETag       string `json:"etag"`
+		}{PartNumber: p.PartNumber, ETag: p.ETag})
+	}
+	payload, _ := json.Marshal(metaReq)
+	req, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, s.metaURL+"/v1/mpu/"+url.PathEscape(uploadID)+"/complete", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.client.Do(req)
+	if err != nil {
+		writeS3Error(w, http.StatusBadGateway, "InternalError", err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		writeS3Error(w, http.StatusNotFound, "NoSuchUpload", "Multipart upload not found")
+		return
+	}
+	if resp.StatusCode >= 300 {
+		writeS3Error(w, resp.StatusCode, "InvalidPart", "CompleteMultipartUpload failed")
+		return
+	}
+	var obj meta.ObjectMeta
+	_ = json.NewDecoder(resp.Body).Decode(&obj)
+	type completeResult struct {
+		XMLName xml.Name `xml:"CompleteMultipartUploadResult"`
+		Xmlns   string   `xml:"xmlns,attr"`
+		Bucket  string   `xml:"Bucket"`
+		Key     string   `xml:"Key"`
+		ETag    string   `xml:"ETag"`
+	}
+	writeXML(w, http.StatusOK, completeResult{
+		Xmlns:  "http://s3.amazonaws.com/doc/2006-03-01/",
+		Bucket: bucket,
+		Key:    key,
+		ETag:   `"` + obj.ETag + `"`,
+	})
+}
+
+func (s *Service) handleAbortMultipart(w http.ResponseWriter, r *http.Request, uploadID string) {
+	req, _ := http.NewRequestWithContext(r.Context(), http.MethodDelete, s.metaURL+"/v1/mpu/"+url.PathEscape(uploadID), nil)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		writeS3Error(w, http.StatusBadGateway, "InternalError", err.Error())
+		return
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		writeS3Error(w, http.StatusNotFound, "NoSuchUpload", "Multipart upload not found")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func writeXML(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(code)
+	_, _ = w.Write([]byte(xml.Header))
+	_ = xml.NewEncoder(w).Encode(v)
+}
+
+func writeS3Error(w http.ResponseWriter, status int, code, msg string) {
+	type errXML struct {
+		XMLName xml.Name `xml:"Error"`
+		Code    string   `xml:"Code"`
+		Message string   `xml:"Message"`
+	}
+	writeXML(w, status, errXML{Code: code, Message: msg})
+}

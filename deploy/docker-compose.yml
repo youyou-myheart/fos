@@ -1,0 +1,75 @@
+services:
+  fos-iam:
+    build: ..
+    entrypoint: ["/usr/local/bin/fos-iam"]
+    environment:
+      LISTEN_ADDR: ":9104"
+      FOS_BACKEND: "${FOS_BACKEND:-memory}"
+      FSTORE_MASTER: "${FSTORE_MASTER:-}"
+      FSTORE_POOL: "${FSTORE_POOL:-fos}"
+      FOS_ROOT_ACCESS_KEY: "${FOS_ROOT_ACCESS_KEY:-fosadmin}"
+      FOS_ROOT_SECRET_KEY: "${FOS_ROOT_SECRET_KEY:-fossecret}"
+    ports:
+      - "9104:9104"
+
+  fos-meta:
+    build: ..
+    entrypoint: ["/usr/local/bin/fos-meta"]
+    environment:
+      LISTEN_ADDR: ":9101"
+      FOS_BACKEND: "${FOS_BACKEND:-memory}"
+      FSTORE_MASTER: "${FSTORE_MASTER:-}"
+      FSTORE_POOL: "${FSTORE_POOL:-fos}"
+    ports:
+      - "9101:9101"
+
+  fos-data:
+    build: ..
+    entrypoint: ["/usr/local/bin/fos-data"]
+    environment:
+      LISTEN_ADDR: ":9102"
+      FOS_BACKEND: "${FOS_BACKEND:-memory}"
+      FSTORE_MASTER: "${FSTORE_MASTER:-}"
+      FSTORE_POOL: "${FSTORE_POOL:-fos}"
+    ports:
+      - "9102:9102"
+
+  fos-gateway:
+    build: ..
+    entrypoint: ["/usr/local/bin/fos-gateway"]
+    depends_on:
+      - fos-iam
+      - fos-meta
+      - fos-data
+    environment:
+      LISTEN_ADDR: ":9100"
+      FOS_IAM_URL: "http://fos-iam:9104"
+      FOS_META_URL: "http://fos-meta:9101"
+      FOS_DATA_URL: "http://fos-data:9102"
+    ports:
+      - "9100:9100"
+
+  fos-gc:
+    build: ..
+    entrypoint: ["/usr/local/bin/fos-gc"]
+    depends_on:
+      - fos-meta
+      - fos-data
+    environment:
+      LISTEN_ADDR: ":9103"
+      FOS_META_URL: "http://fos-meta:9101"
+      FOS_DATA_URL: "http://fos-data:9102"
+      FOS_GC_INTERVAL: "30s"
+    ports:
+      - "9103:9103"
+
+  fos-rebalancer:
+    build: ..
+    entrypoint: ["/usr/local/bin/fos-rebalancer"]
+    environment:
+      LISTEN_ADDR: ":9105"
+      FSTORE_MASTER_ADMIN: "${FSTORE_MASTER_ADMIN:-}"
+      FSTORE_ADMIN_TOKEN: "${FSTORE_ADMIN_TOKEN:-}"
+      FOS_SKEW_THRESHOLD_PCT: "15.0"
+    ports:
+      - "9105:9105"
