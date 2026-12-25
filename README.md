@@ -1,48 +1,53 @@
 # `fos` — Cloud-Native Microservice Object Storage on FStore
 
-`fos` (**FStore Object Storage**) is a decoupled, S3-compatible microservice object storage system built on top of [FStore](https://github.com/youyou-myheart/FStore)'s strongly consistent distributed KV (`FMeta`) and append/finalize Blob storage (`chunk_server` + `FHA`).
+`fos` (**FStore Object Storage**) 是基于 [**FStore**](https://github.com/youyou-myheart/FStore)（分布式强一致 KV `FMeta` + 高吞吐 Blob `chunk_server` + 原生 EC Space）构建的云原生 S3 兼容微服务对象存储系统。
 
-## Microservice Architecture
+## 架构概览
 
 ```mermaid
 flowchart TD
-  C["S3 Clients (aws-cli / boto3 / DuckDB / PyTorch)"] --> GW["fos-gateway (:9100)<br/>S3 REST XML + Range + Multipart"]
-  GW --> IAM["fos-iam (:9104)<br/>AccessKey + AWS SigV4 Auth"]
-  GW --> META["fos-meta (:9101)<br/>Bucket / Object / MPU Catalog (FStore KV)"]
-  GW --> DATA["fos-data (:9102)<br/>Streaming Blob & Range Plane (FStore Blob)"]
-  GC["fos-gc (:9103)<br/>Orphan & Deleted Blob Reaper"] --> META
+  C["S3 Clients (aws-cli / boto3 / DuckDB / PyTorch)"] --> GW["fos-gateway (:9100)<br/>S3 REST + 流式 I/O + CRC32C/SHA256 + WORM"]
+  GW --> IAM["fos-iam (:9104)<br/>SigV4 / Presigned / LRU 缓存"]
+  GW --> META["fos-meta (:9101)<br/>按 Bucket 分片元数据 / Versioning / Lifecycle / Quota / Pool 目录"]
+  GW --> DATA["fos-data (:9102)<br/>多集群多 Pool 路由 / 小对象聚合 / 4 级 QoS"]
+  GC["fos-gc (:9103)<br/>多 Pool 回收 / Pack Compaction / Lifecycle 过期"] --> META
   GC --> DATA
-  RB["fos-rebalancer (:9105)<br/>Disk Capacity & Hotspot Planner"] --> FM["FStore FMaster Admin"]
-  IAM --> FS[("FStore 9-Node Cluster")]
-  META --> FS
+  RB["fos-rebalancer (:9105)<br/>多集群采集 / 闭环均衡 / 冷热 EC 分层"] --> META
+  RB --> DATA
+  RB --> FM["FStore FMaster Admin (Cluster 1..N)"]
+  CLI["fosctl Admin CLI"] --> META
+  CLI --> DATA
+  CLI --> GC
+  CLI --> RB
+  META --> FS[("FStore Cluster 1..N (Multi-Pool)")]
   DATA --> FS
+  IAM --> FS
 ```
 
-| Service | Default Port | Responsibility | Scaling |
-|---|---:|---|---|
-| `fos-gateway` | `:9100` | S3 REST API (`ListBuckets`, `Create/Head/DeleteBucket`, `ListObjectsV2`, `Put/Get/Head/DeleteObject`, `CopyObject`, HTTP 206 `Range`, `MultipartUpload`) | Stateless, horizontal |
-| `fos-meta` | `:9101` | Bucket/Object/Multipart manifests, `If-None-Match` / `If-Match` CAS, zero-copy multipart extent stitching, GC queue | Stateless over FStore KV |
-| `fos-data` | `:9102` | Streaming Blob upload (`CreateBlob` → `Append` → `FinalizeBlob`), exact chunk `Range` reads, `DeleteBlob` | Stateless over FStore Blobs |
-| `fos-iam` | `:9104` | AccessKey/SecretKey management, roles, `AWS4-HMAC-SHA256` SigV4 verification | Stateless over FStore KV |
-| `fos-gc` | `:9103` | Background orphan/deleted Blob garbage collection (`POST /v1/run-once` + periodic loop) | Worker |
-| `fos-rebalancer` | `:9105` | Scrapes FStore `fmaster` Admin HTTP `/v1/cluster` and computes capacity-skew rebalance plans | Worker |
+## 文档目录（`docs/`）
 
-Every microservice exposes `GET /healthz`, `GET /readyz`, and Prometheus `GET /metrics`.
+所有系统设计、协议说明、调度算法、运维手册与压测报告统一整理在 [`docs/`](docs/README.md)：
 
-## Quick Start
+| 文档 | 内容说明 |
+|---|---|
+| [docs/README.md](docs/README.md) | 完整文档导航 |
+| [docs/architecture.md](docs/architecture.md) | 6 微服务解耦架构、请求全链路、内部鉴权与 Trace ID |
+| [docs/s3-api-and-security.md](docs/s3-api-and-security.md) | S3 协议兼容矩阵、SigV4/Presigned/分块验签、IAM 缓存、端到端校验、配额与 WORM |
+| [docs/metadata-and-sharding.md](docs/metadata-and-sharding.md) | `fos-meta` KV 模型、按 Bucket 多 Shard 路由、Versioning、Multipart 零拷贝拼接与 Lifecycle |
+| [docs/data-plane-and-packing.md](docs/data-plane-and-packing.md) | `fos-data` 真流式读写、小对象聚合（Small-Object Packing）、Pack Compaction 回收与跨 Pool 拷贝 |
+| [docs/multi-cluster-and-scheduling.md](docs/multi-cluster-and-scheduling.md) | 多 FStore 集群/多 Pool 注册、容量+流量综合调度、动态热挂载与闭环 Rebalance/冷热 EC 分层 |
+| [docs/qos-and-priority.md](docs/qos-and-priority.md) | 4 级优先级调度（P0–P3）、前台压力让路、后台令牌桶限速与 `/v1/qos` 动态热调 |
+| [docs/operations-and-deployment.md](docs/operations-and-deployment.md) | `fosctl` CLI、Docker Compose、K8s Helm Chart + HPA、Grafana/Prometheus 告警 |
+| [docs/BENCHMARK.md](docs/BENCHMARK.md) | 真实 9 节点 FStore + 6 微服务端到端性能基线报告 |
 
-### 1. Run Unit & 6-Microservice Integration Tests (No CGO required)
+## 快速开始
+
 ```bash
+# 1. 运行全套 -race 单元测试与 6 微服务集成测试（无需 CGO）
 go test -race -v ./...
 make build
-```
 
-### 2. Run End-to-End Against a Real 9-Node FStore Cluster (Linux + `libfstore_c.so`)
-```bash
-python3 scripts/fstore-fos-onebox.py /path/to/FStore "$HOME/build-fstore" ./bin
-```
-
-### 3. Docker Compose
-```bash
-docker compose -f deploy/docker-compose.yml up --build
+# 2. 对接真实 9 节点 FStore 集群运行端到端验证与性能基准
+python3 scripts/fstore-fos-onebox.py /path/to/FStore "$HOME/build-fstore" /tmp/fos-bin
+python3 scripts/fos-s3-compat-and-bench.py /path/to/FStore "$HOME/build-fstore" /tmp/fos-bin
 ```
