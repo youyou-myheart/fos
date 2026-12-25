@@ -19,36 +19,47 @@ import (
 )
 
 const (
-	bucketPrefix  = "fos/buckets/"
-	objectPrefix  = "fos/objects/"
-	mpuPrefix     = "fos/mpu/"
-	mpuPartPrefix = "fos/mpu-parts/"
-	gcBlobPrefix  = "fos/gc/blobs/"
+	bucketPrefix       = "fos/buckets/"
+	objectPrefix       = "fos/objects/"
+	versionPrefix      = "fos/versions/"
+	mpuPrefix          = "fos/mpu/"
+	mpuPartPrefix      = "fos/mpu-parts/"
+	gcBlobPrefix       = "fos/gc/blobs/"
+	lifecyclePrefix    = "fos/lifecycle/"
+	notificationPrefix = "fos/notifications/"
+	clusterPrefix      = "fos/clusters/"
+	poolPrefix         = "fos/pools/"
 )
 
 type Bucket struct {
-	Name      string `json:"name"`
-	Owner     string `json:"owner"`
-	CreatedAt string `json:"created_at"`
+	Name       string `json:"name"`
+	Owner      string `json:"owner"`
+	CreatedAt  string `json:"created_at"`
+	Versioning string `json:"versioning,omitempty"` // "" | "Enabled" | "Suspended"
 }
 
 type BlobExtent struct {
-	BlobID string `json:"blob_id"`
-	Offset int64  `json:"offset"`
-	Length int64  `json:"length"`
-	ETag   string `json:"etag,omitempty"`
+	BlobID    string `json:"blob_id"`
+	ClusterID string `json:"cluster_id,omitempty"`
+	PoolID    string `json:"pool_id,omitempty"`
+	Offset    int64  `json:"offset"`
+	Length    int64  `json:"length"`
+	ETag      string `json:"etag,omitempty"`
+	Packed    bool   `json:"packed,omitempty"`
 }
 
 type ObjectMeta struct {
-	Bucket       string            `json:"bucket"`
-	Key          string            `json:"key"`
-	Size         int64             `json:"size"`
-	ETag         string            `json:"etag"`
-	ContentType  string            `json:"content_type"`
-	UserMetadata map[string]string `json:"user_metadata,omitempty"`
-	Extents      []BlobExtent      `json:"extents"`
-	LastModified string            `json:"last_modified"`
-	StorageClass string            `json:"storage_class,omitempty"` // STANDARD | EC_4_2
+	Bucket         string            `json:"bucket"`
+	Key            string            `json:"key"`
+	VersionID      string            `json:"version_id,omitempty"`
+	IsDeleteMarker bool              `json:"is_delete_marker,omitempty"`
+	Size           int64             `json:"size"`
+	ETag           string            `json:"etag"`
+	ContentType    string            `json:"content_type"`
+	UserMetadata   map[string]string `json:"user_metadata,omitempty"`
+	Extents        []BlobExtent      `json:"extents"`
+	LastModified   string            `json:"last_modified"`
+	StorageClass   string            `json:"storage_class,omitempty"` // STANDARD | STANDARD_IA | GLACIER_EC
 }
 
 type PutObjectRequest struct {
@@ -76,6 +87,8 @@ type MultipartUpload struct {
 type MultipartPart struct {
 	PartNumber int    `json:"part_number"`
 	BlobID     string `json:"blob_id"`
+	ClusterID  string `json:"cluster_id,omitempty"`
+	PoolID     string `json:"pool_id,omitempty"`
 	Size       int64  `json:"size"`
 	ETag       string `json:"etag"`
 }
@@ -88,21 +101,28 @@ type CompleteMultipartRequest struct {
 }
 
 type GCBatchEntry struct {
-	GCKey  string `json:"gc_key"`
-	BlobID string `json:"blob_id"`
+	GCKey     string `json:"gc_key"`
+	BlobID    string `json:"blob_id"`
+	ClusterID string `json:"cluster_id,omitempty"`
+	PoolID    string `json:"pool_id,omitempty"`
+	Packed    bool   `json:"packed,omitempty"`
+	DeadBytes int64  `json:"dead_bytes,omitempty"`
 }
 
 // Service implements the fos-meta microservice backed by FStore KV.
 type Service struct {
-	kv      storage.KVStore
-	metrics *metrics.Registry
-	mpuSeq  atomic.Uint64
+	kv         storage.KVStore
+	metrics    *metrics.Registry
+	mpuSeq     atomic.Uint64
+	verSeq     atomic.Uint64
+	notifyHTTP *http.Client
 }
 
 func New(kv storage.KVStore) *Service {
 	return &Service{
-		kv:      kv,
-		metrics: metrics.New("fos-meta"),
+		kv:         kv,
+		metrics:    metrics.New("fos-meta"),
+		notifyHTTP: &http.Client{Timeout: 3 * time.Second},
 	}
 }
 
@@ -178,13 +198,32 @@ func (s *Service) enqueueGCBlobs(ctx context.Context, extents []BlobExtent) {
 		if ext.BlobID == "" {
 			continue
 		}
-		_ = s.kv.Put(ctx, gcBlobPrefix+ext.BlobID, []byte(ext.BlobID))
+		poolPart := ext.PoolID
+		if poolPart == "" {
+			poolPart = "default"
+		}
+		gcKey := fmt.Sprintf("%s%s/%s", gcBlobPrefix, poolPart, ext.BlobID)
+		if ext.Packed {
+			// Packed extents share a pack blob; record dead bytes per extent under a unique key.
+			gcKey = fmt.Sprintf("%spack/%s/%s/%d-%d", gcBlobPrefix, poolPart, ext.BlobID, ext.Offset, ext.Length)
+		}
+		entry := GCBatchEntry{
+			GCKey:     gcKey,
+			BlobID:    ext.BlobID,
+			ClusterID: ext.ClusterID,
+			PoolID:    ext.PoolID,
+			Packed:    ext.Packed,
+			DeadBytes: ext.Length,
+		}
+		raw, _ := json.Marshal(entry)
+		_ = s.kv.Put(ctx, gcKey, raw)
 	}
 }
 
 func (s *Service) PutObject(ctx context.Context, req PutObjectRequest) (ObjectMeta, error) {
 	obj := req.Object
-	if _, ok, err := s.GetBucket(ctx, obj.Bucket); err != nil {
+	b, ok, err := s.GetBucket(ctx, obj.Bucket)
+	if err != nil {
 		return ObjectMeta{}, err
 	} else if !ok {
 		return ObjectMeta{}, storage.ErrNotFound
@@ -195,6 +234,9 @@ func (s *Service) PutObject(ctx context.Context, req PutObjectRequest) (ObjectMe
 	if obj.StorageClass == "" {
 		obj.StorageClass = "STANDARD"
 	}
+	if b.Versioning == "Enabled" {
+		obj.VersionID = fmt.Sprintf("v-%d-%d", time.Now().UnixNano(), s.verSeq.Add(1))
+	}
 	k := objectKey(obj.Bucket, obj.Key)
 	prevRaw, prevExists, err := s.kv.Get(ctx, k)
 	if err != nil {
@@ -204,18 +246,23 @@ func (s *Service) PutObject(ctx context.Context, req PutObjectRequest) (ObjectMe
 	if prevExists {
 		_ = json.Unmarshal(prevRaw, &prevObj)
 	}
-	if req.IfNoneMatch == "*" && prevExists {
+	if req.IfNoneMatch == "*" && prevExists && !prevObj.IsDeleteMarker {
 		return ObjectMeta{}, storage.ErrConflict
 	}
 	if req.IfMatch != "" {
 		want := strings.Trim(req.IfMatch, `"`)
-		if !prevExists || strings.Trim(prevObj.ETag, `"`) != want {
+		if !prevExists || prevObj.IsDeleteMarker || strings.Trim(prevObj.ETag, `"`) != want {
 			return ObjectMeta{}, storage.ErrConflict
 		}
 	}
 	nextRaw, err := json.Marshal(obj)
 	if err != nil {
 		return ObjectMeta{}, err
+	}
+	if b.Versioning == "Enabled" {
+		if err := s.kv.Put(ctx, versionKey(obj.Bucket, obj.Key, obj.VersionID), nextRaw); err != nil {
+			return ObjectMeta{}, err
+		}
 	}
 	var expected []byte
 	if prevExists {
@@ -224,10 +271,11 @@ func (s *Service) PutObject(ctx context.Context, req PutObjectRequest) (ObjectMe
 	if err := s.kv.CompareAndSwap(ctx, k, expected, nextRaw); err != nil {
 		return ObjectMeta{}, err
 	}
-	if prevExists {
+	if prevExists && b.Versioning != "Enabled" {
 		s.enqueueGCBlobs(ctx, prevObj.Extents)
 	}
 	s.metrics.Counter("fos_meta_objects_put_total").Add(1)
+	s.emitEvent(ctx, obj.Bucket, "s3:ObjectCreated:Put", obj)
 	return obj, nil
 }
 
@@ -240,10 +288,34 @@ func (s *Service) GetObject(ctx context.Context, bucket, key string) (ObjectMeta
 	if err := json.Unmarshal(raw, &obj); err != nil {
 		return ObjectMeta{}, false, err
 	}
+	if obj.IsDeleteMarker {
+		return ObjectMeta{}, false, nil
+	}
 	return obj, true, nil
 }
 
 func (s *Service) DeleteObject(ctx context.Context, bucket, key string) (bool, error) {
+	b, ok, err := s.GetBucket(ctx, bucket)
+	if err != nil || !ok {
+		return false, err
+	}
+	if b.Versioning == "Enabled" {
+		dm := ObjectMeta{
+			Bucket:         bucket,
+			Key:            key,
+			VersionID:      fmt.Sprintf("dm-%d-%d", time.Now().UnixNano(), s.verSeq.Add(1)),
+			IsDeleteMarker: true,
+			LastModified:   time.Now().UTC().Format(time.RFC3339),
+		}
+		raw, _ := json.Marshal(dm)
+		_ = s.kv.Put(ctx, versionKey(bucket, key, dm.VersionID), raw)
+		if err := s.kv.Put(ctx, objectKey(bucket, key), raw); err != nil {
+			return false, err
+		}
+		s.metrics.Counter("fos_meta_objects_deleted_total").Add(1)
+		s.emitEvent(ctx, bucket, "s3:ObjectRemoved:DeleteMarkerCreated", dm)
+		return true, nil
+	}
 	obj, ok, err := s.GetObject(ctx, bucket, key)
 	if err != nil || !ok {
 		return false, err
@@ -253,6 +325,7 @@ func (s *Service) DeleteObject(ctx context.Context, bucket, key string) (bool, e
 	}
 	s.enqueueGCBlobs(ctx, obj.Extents)
 	s.metrics.Counter("fos_meta_objects_deleted_total").Add(1)
+	s.emitEvent(ctx, bucket, "s3:ObjectRemoved:Delete", obj)
 	return true, nil
 }
 
@@ -408,10 +481,12 @@ func (s *Service) CompleteMultipart(ctx context.Context, uploadID string, req Co
 	var totalSize int64
 	for _, p := range ordered {
 		extents = append(extents, BlobExtent{
-			BlobID: p.BlobID,
-			Offset: 0,
-			Length: p.Size,
-			ETag:   p.ETag,
+			BlobID:    p.BlobID,
+			ClusterID: p.ClusterID,
+			PoolID:    p.PoolID,
+			Offset:    0,
+			Length:    p.Size,
+			ETag:      p.ETag,
 		})
 		totalSize += p.Size
 		if rawMD5, err := hex.DecodeString(strings.Trim(p.ETag, `"`)); err == nil {
@@ -473,7 +548,13 @@ func (s *Service) ListGCBlobs(ctx context.Context, limit int) ([]GCBatchEntry, e
 	}
 	out := make([]GCBatchEntry, 0, len(entries))
 	for _, e := range entries {
-		out = append(out, GCBatchEntry{GCKey: e.Key, BlobID: string(e.Value)})
+		var item GCBatchEntry
+		if err := json.Unmarshal(e.Value, &item); err == nil && item.BlobID != "" {
+			item.GCKey = e.Key
+			out = append(out, item)
+		} else {
+			out = append(out, GCBatchEntry{GCKey: e.Key, BlobID: string(e.Value)})
+		}
 	}
 	return out, nil
 }
@@ -686,6 +767,7 @@ func (s *Service) Handler() http.Handler {
 		}
 		w.WriteHeader(http.StatusOK)
 	})
+	s.registerExtensions(mux)
 	return mux
 }
 

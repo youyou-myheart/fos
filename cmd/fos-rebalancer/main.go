@@ -28,6 +28,9 @@ func main() {
 		os.Getenv("FSTORE_ADMIN_TOKEN"),
 		thresh,
 	)
+	if metaURL := os.Getenv("FOS_META_URL"); metaURL != "" {
+		svc.ConfigureEndpoints(metaURL, os.Getenv("FOS_DATA_URL"))
+	}
 	srv := &http.Server{Addr: listen, Handler: svc.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		log.Printf("fos-rebalancer listening on %s (threshold=%.1f%%)", listen, thresh)

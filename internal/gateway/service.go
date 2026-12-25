@@ -13,10 +13,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/youyou-myheart/fos/internal/cluster"
+	"github.com/youyou-myheart/fos/internal/data"
 	"github.com/youyou-myheart/fos/internal/iam"
 	"github.com/youyou-myheart/fos/internal/meta"
 	"github.com/youyou-myheart/fos/internal/metrics"
-	"github.com/youyou-myheart/fos/pkg/storage"
+	"github.com/youyou-myheart/fos/internal/sigv4"
 )
 
 type Config struct {
@@ -35,11 +37,16 @@ type Service struct {
 }
 
 func New(cfg Config) *Service {
+	transport := &http.Transport{
+		MaxIdleConns:        512,
+		MaxIdleConnsPerHost: 256,
+		IdleConnTimeout:     90 * time.Second,
+	}
 	return &Service{
 		metaURL: strings.TrimRight(cfg.MetaURL, "/"),
 		dataURL: strings.TrimRight(cfg.DataURL, "/"),
 		iamURL:  strings.TrimRight(cfg.IAMURL, "/"),
-		client:  &http.Client{Timeout: 60 * time.Second},
+		client:  &http.Client{Timeout: 120 * time.Second, Transport: transport},
 		metrics: metrics.New("fos-gateway"),
 	}
 }
@@ -136,23 +143,46 @@ func (s *Service) handleS3(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	q := r.URL.Query()
 	if key == "" {
 		switch r.Method {
 		case http.MethodPut:
-			s.handleCreateBucket(w, r, bucket, authResp.Tenant)
+			if _, ok := q["versioning"]; ok {
+				s.handlePutBucketVersioning(w, r, bucket)
+			} else if _, ok := q["lifecycle"]; ok {
+				s.handlePutBucketLifecycle(w, r, bucket)
+			} else {
+				s.handleCreateBucket(w, r, bucket, authResp.Tenant)
+			}
 		case http.MethodHead:
 			s.handleHeadBucket(w, r, bucket)
 		case http.MethodDelete:
-			s.handleDeleteBucket(w, r, bucket)
+			if _, ok := q["lifecycle"]; ok {
+				s.handleDeleteBucketLifecycle(w, r, bucket)
+			} else {
+				s.handleDeleteBucket(w, r, bucket)
+			}
 		case http.MethodGet:
-			s.handleListObjectsV2(w, r, bucket)
+			if _, ok := q["versioning"]; ok {
+				s.handleGetBucketVersioning(w, r, bucket)
+			} else if _, ok := q["versions"]; ok {
+				s.handleListObjectVersions(w, r, bucket)
+			} else if _, ok := q["lifecycle"]; ok {
+				s.handleGetBucketLifecycle(w, r, bucket)
+			} else {
+				s.handleListObjectsV2(w, r, bucket)
+			}
+		case http.MethodPost:
+			if _, ok := q["delete"]; ok {
+				s.handleBatchDelete(w, r, bucket)
+			} else {
+				writeS3Error(w, http.StatusBadRequest, "InvalidRequest", "unsupported bucket POST operation")
+			}
 		default:
 			writeS3Error(w, http.StatusMethodNotAllowed, "MethodNotAllowed", "Method Not Allowed")
 		}
 		return
 	}
-
-	q := r.URL.Query()
 	switch r.Method {
 	case http.MethodPost:
 		if _, hasUploads := q["uploads"]; hasUploads {
@@ -337,25 +367,73 @@ func (s *Service) handleListObjectsV2(w http.ResponseWriter, r *http.Request, bu
 	writeXML(w, http.StatusOK, out)
 }
 
-func (s *Service) putBlobToData(ctx context.Context, body io.Reader) (storage.BlobInfo, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.dataURL+"/v1/blobs", body)
+func (s *Service) selectPool(ctx context.Context, storageClass string, size int64) cluster.PoolConfig {
+	u := fmt.Sprintf("%s/v1/pools/select?storage_class=%s&size=%d", s.metaURL, url.QueryEscape(storageClass), size)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return storage.BlobInfo{}, err
+		return cluster.PoolConfig{ID: cluster.DefaultPoolID, ClusterID: cluster.DefaultClusterID, StorageClass: cluster.NormalizeStorageClass(storageClass)}
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return storage.BlobInfo{}, err
+		return cluster.PoolConfig{ID: cluster.DefaultPoolID, ClusterID: cluster.DefaultClusterID, StorageClass: cluster.NormalizeStorageClass(storageClass)}
+	}
+	defer resp.Body.Close()
+	var picked cluster.PoolConfig
+	if resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&picked) == nil && picked.ID != "" {
+		return picked
+	}
+	return cluster.PoolConfig{ID: cluster.DefaultPoolID, ClusterID: cluster.DefaultClusterID, StorageClass: cluster.NormalizeStorageClass(storageClass)}
+}
+
+func (s *Service) putBlobToData(ctx context.Context, body io.Reader, poolID string, contentLen int64, pack bool, priority string) (data.PutBlobResult, error) {
+	q := url.Values{}
+	if poolID != "" {
+		q.Set("pool", poolID)
+	}
+	if pack {
+		q.Set("pack", "1")
+	}
+	target := s.dataURL + "/v1/blobs"
+	if enc := q.Encode(); enc != "" {
+		target += "?" + enc
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, target, body)
+	if err != nil {
+		return data.PutBlobResult{}, err
+	}
+	if contentLen >= 0 {
+		req.ContentLength = contentLen
+	}
+	if priority != "" {
+		req.Header.Set("X-Fos-Priority", priority)
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return data.PutBlobResult{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(resp.Body)
-		return storage.BlobInfo{}, fmt.Errorf("fos-data put failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		return data.PutBlobResult{}, fmt.Errorf("fos-data put failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
-	var info storage.BlobInfo
+	var info data.PutBlobResult
 	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
-		return storage.BlobInfo{}, err
+		return data.PutBlobResult{}, err
 	}
 	return info, nil
+}
+
+func unwrapUploadBody(r *http.Request) (io.Reader, int64) {
+	if strings.EqualFold(r.Header.Get("X-Amz-Content-Sha256"), sigv4.StreamingPayloadHeader) {
+		decodedLen := int64(-1)
+		if v := r.Header.Get("X-Amz-Decoded-Content-Length"); v != "" {
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+				decodedLen = n
+			}
+		}
+		return sigv4.NewChunkedReader(r.Body), decodedLen
+	}
+	return r.Body, r.ContentLength
 }
 
 func extractUserMeta(h http.Header) map[string]string {
@@ -373,7 +451,16 @@ func extractUserMeta(h http.Header) map[string]string {
 }
 
 func (s *Service) handlePutObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
-	info, err := s.putBlobToData(r.Context(), r.Body)
+	bodyReader, contentLen := unwrapUploadBody(r)
+	storageClass := cluster.NormalizeStorageClass(r.Header.Get("X-Amz-Storage-Class"))
+	pool := s.selectPool(r.Context(), storageClass, contentLen)
+	pack := contentLen >= 0 && contentLen <= 64*1024 && r.Header.Get("X-Fos-No-Pack") != "1"
+	priority := "p0"
+	if contentLen > 1024*1024 {
+		priority = "p1"
+	}
+
+	info, err := s.putBlobToData(r.Context(), bodyReader, pool.ID, contentLen, pack, priority)
 	if err != nil {
 		writeS3Error(w, http.StatusBadGateway, "InternalError", err.Error())
 		return
@@ -389,9 +476,18 @@ func (s *Service) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 			Size:         info.Size,
 			ETag:         info.ETag,
 			ContentType:  ct,
+			StorageClass: storageClass,
 			UserMetadata: extractUserMeta(r.Header),
 			Extents: []meta.BlobExtent{
-				{BlobID: info.ID, Offset: 0, Length: info.Size, ETag: info.ETag},
+				{
+					BlobID:    info.ID,
+					ClusterID: pool.ClusterID,
+					PoolID:    info.PoolID,
+					Offset:    info.Offset,
+					Length:    info.Size,
+					ETag:      info.ETag,
+					Packed:    info.Packed,
+				},
 			},
 		},
 		IfNoneMatch: r.Header.Get("If-None-Match"),
@@ -417,7 +513,13 @@ func (s *Service) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 		writeS3Error(w, mresp.StatusCode, "InternalError", "Metadata commit failed")
 		return
 	}
+	var saved meta.ObjectMeta
+	_ = json.NewDecoder(mresp.Body).Decode(&saved)
 	w.Header().Set("ETag", `"`+info.ETag+`"`)
+	if saved.VersionID != "" {
+		w.Header().Set("X-Amz-Version-Id", saved.VersionID)
+	}
+	w.Header().Set("X-Amz-Storage-Class", storageClass)
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -440,14 +542,15 @@ func (s *Service) handleCopyObject(w http.ResponseWriter, r *http.Request, dstBu
 	// Copy data into a fresh immutable FStore Blob so deleting source never breaks copy.
 	var fullBuf bytes.Buffer
 	for _, ext := range srcObj.Extents {
-		chunk, rerr := s.readBlobRange(r.Context(), ext.BlobID, ext.Offset, ext.Length)
+		chunk, rerr := s.readBlobRange(r.Context(), ext.PoolID, ext.BlobID, ext.Offset, ext.Length)
 		if rerr != nil {
 			writeS3Error(w, http.StatusBadGateway, "InternalError", rerr.Error())
 			return
 		}
 		_, _ = fullBuf.Write(chunk)
 	}
-	info, err := s.putBlobToData(r.Context(), &fullBuf)
+	pool := s.selectPool(r.Context(), srcObj.StorageClass, int64(fullBuf.Len()))
+	info, err := s.putBlobToData(r.Context(), &fullBuf, pool.ID, int64(fullBuf.Len()), false, "p1")
 	if err != nil {
 		writeS3Error(w, http.StatusBadGateway, "InternalError", err.Error())
 		return
@@ -500,12 +603,16 @@ func (s *Service) fetchObjectMeta(ctx context.Context, bucket, key string) (meta
 	return obj, http.StatusOK
 }
 
-func (s *Service) readBlobRange(ctx context.Context, blobID string, offset, length int64) ([]byte, error) {
+func (s *Service) readBlobRange(ctx context.Context, poolID, blobID string, offset, length int64) ([]byte, error) {
 	u := fmt.Sprintf("%s/v1/blobs/%s?offset=%d&length=%d", s.dataURL, url.PathEscape(blobID), offset, length)
+	if poolID != "" {
+		u += "&pool=" + url.QueryEscape(poolID)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("X-Fos-Priority", "p0")
 	resp, err := s.client.Do(req)
 	if err != nil {
 		return nil, err
@@ -554,7 +661,8 @@ func parseByteRange(hdr string, total int64) (start, end int64, ok bool) {
 }
 
 func (s *Service) handleGetObject(w http.ResponseWriter, r *http.Request, bucket, key string, headOnly bool) {
-	obj, code := s.fetchObjectMeta(r.Context(), bucket, key)
+	versionID := r.URL.Query().Get("versionId")
+	obj, code := s.fetchObjectMetaVersion(r.Context(), bucket, key, versionID)
 	if code == http.StatusNotFound {
 		writeS3Error(w, http.StatusNotFound, "NoSuchKey", "The specified key does not exist")
 		return
@@ -567,6 +675,12 @@ func (s *Service) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 	w.Header().Set("Content-Type", obj.ContentType)
 	w.Header().Set("ETag", `"`+obj.ETag+`"`)
 	w.Header().Set("Accept-Ranges", "bytes")
+	if obj.VersionID != "" {
+		w.Header().Set("X-Amz-Version-Id", obj.VersionID)
+	}
+	if obj.StorageClass != "" {
+		w.Header().Set("X-Amz-Storage-Class", obj.StorageClass)
+	}
 	for k, v := range obj.UserMetadata {
 		w.Header().Set("X-Amz-Meta-"+k, v)
 	}
@@ -595,7 +709,16 @@ func (s *Service) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 	if obj.Size > 0 {
 		reqLen = end - start + 1
 	}
-	out := make([]byte, 0, reqLen)
+
+	// True streaming GET: write headers immediately and stream each overlapping
+	// extent directly from fos-data without buffering the object in gateway RAM.
+	w.Header().Set("Content-Length", strconv.FormatInt(reqLen, 10))
+	w.WriteHeader(status)
+	if reqLen == 0 {
+		return
+	}
+
+	flusher, canFlush := w.(http.Flusher)
 	var pos int64
 	reqEnd := start + reqLen
 	for _, ext := range obj.Extents {
@@ -613,21 +736,21 @@ func (s *Service) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 		if sliceEnd > ext.Length {
 			sliceEnd = ext.Length
 		}
-		chunk, err := s.readBlobRange(r.Context(), ext.BlobID, ext.Offset+sliceStart, sliceEnd-sliceStart)
-		if err != nil {
-			writeS3Error(w, http.StatusBadGateway, "InternalError", err.Error())
+		if err := s.streamBlobRange(r.Context(), w, ext.PoolID, ext.BlobID, ext.Offset+sliceStart, sliceEnd-sliceStart); err != nil {
 			return
 		}
-		out = append(out, chunk...)
+		if canFlush {
+			flusher.Flush()
+		}
 	}
-
-	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
-	w.WriteHeader(status)
-	_, _ = w.Write(out)
 }
 
 func (s *Service) handleDeleteObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	vid := r.URL.Query().Get("versionId")
 	u := fmt.Sprintf("%s/v1/objects/%s/%s", s.metaURL, url.PathEscape(bucket), key)
+	if vid != "" {
+		u = fmt.Sprintf("%s/v1/version-object/%s/%s?versionId=%s", s.metaURL, url.PathEscape(bucket), key, url.QueryEscape(vid))
+	}
 	req, _ := http.NewRequestWithContext(r.Context(), http.MethodDelete, u, nil)
 	resp, err := s.client.Do(req)
 	if err != nil {
@@ -684,7 +807,9 @@ func (s *Service) handleUploadPart(w http.ResponseWriter, r *http.Request, uploa
 		writeS3Error(w, http.StatusBadRequest, "InvalidArgument", "invalid partNumber")
 		return
 	}
-	info, err := s.putBlobToData(r.Context(), r.Body)
+	bodyReader, contentLen := unwrapUploadBody(r)
+	pool := s.selectPool(r.Context(), r.Header.Get("X-Amz-Storage-Class"), contentLen)
+	info, err := s.putBlobToData(r.Context(), bodyReader, pool.ID, contentLen, false, "p1")
 	if err != nil {
 		writeS3Error(w, http.StatusBadGateway, "InternalError", err.Error())
 		return
@@ -692,6 +817,8 @@ func (s *Service) handleUploadPart(w http.ResponseWriter, r *http.Request, uploa
 	payload, _ := json.Marshal(meta.MultipartPart{
 		PartNumber: partNum,
 		BlobID:     info.ID,
+		ClusterID:  pool.ClusterID,
+		PoolID:     info.PoolID,
 		Size:       info.Size,
 		ETag:       info.ETag,
 	})
