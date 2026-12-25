@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/youyou-myheart/fos/internal/auth"
+	"github.com/youyou-myheart/fos/internal/lease"
 	"github.com/youyou-myheart/fos/internal/meta"
 	"github.com/youyou-myheart/fos/internal/metrics"
 	"github.com/youyou-myheart/fos/internal/qos"
@@ -25,6 +26,7 @@ type RunSummary struct {
 	RewrittenObjs  int   `json:"rewritten_objects"`
 	ExpiredObjects int   `json:"expired_objects"`
 	AbortedMPUs    int   `json:"aborted_mpus"`
+	SkippedStandby bool  `json:"skipped_standby,omitempty"`
 	Errors         int   `json:"errors"`
 }
 
@@ -32,27 +34,60 @@ type RunSummary struct {
 // expiration microservice, throttled under P3 QoS priority so foreground S3
 // latency is never impacted.
 type Service struct {
-	metaURL string
-	dataURL string
-	client  *http.Client
-	qos     *qos.Scheduler
-	metrics *metrics.Registry
+	metaURL     string
+	dataURL     string
+	client      *http.Client
+	qos         *qos.Scheduler
+	metrics     *metrics.Registry
+	leaseClient *lease.MetaClient
+	holderID    string
+	leaseTTL    time.Duration
 }
 
 func New(metaURL, dataURL string) *Service {
 	reg := metrics.New("fos-gc")
+	cl := auth.NewClient(15*time.Second, nil)
 	return &Service{
-		metaURL: strings.TrimRight(metaURL, "/"),
-		dataURL: strings.TrimRight(dataURL, "/"),
-		client:  auth.NewClient(15*time.Second, nil),
-		qos:     qos.New(qos.Config{MaxConcurrent: 16, MaxBackground: 4}, reg),
-		metrics: reg,
+		metaURL:     strings.TrimRight(metaURL, "/"),
+		dataURL:     strings.TrimRight(dataURL, "/"),
+		client:      cl,
+		qos:         qos.New(qos.Config{MaxConcurrent: 16, MaxBackground: 4}, reg),
+		metrics:     reg,
+		leaseClient: lease.NewMetaClient(metaURL, cl),
 	}
+}
+
+// EnableLeaderElection enables Active-Standby HA coordination via fos-meta distributed leases.
+func (s *Service) EnableLeaderElection(holderID string, ttl time.Duration) {
+	s.holderID = holderID
+	if ttl <= 0 {
+		ttl = 10 * time.Second
+	}
+	s.leaseTTL = ttl
+}
+
+func (s *Service) tryAcquireLeadership(ctx context.Context) (bool, error) {
+	if s.holderID == "" || s.leaseClient == nil {
+		return true, nil
+	}
+	_, ok, err := s.leaseClient.Acquire(ctx, "fos-gc-leader", s.holderID, s.leaseTTL)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		s.metrics.Counter("fos_gc_standby_skips_total").Add(1)
+	}
+	return ok, nil
 }
 
 func (s *Service) QoS() *qos.Scheduler { return s.qos }
 
 func (s *Service) RunOnce(ctx context.Context, limit int) (RunSummary, error) {
+	if isLeader, err := s.tryAcquireLeadership(ctx); err != nil {
+		return RunSummary{}, err
+	} else if !isLeader {
+		return RunSummary{SkippedStandby: true}, nil
+	}
 	if limit <= 0 {
 		limit = 64
 	}

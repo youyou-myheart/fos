@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/youyou-myheart/fos/internal/auth"
+	"github.com/youyou-myheart/fos/internal/cache"
 	"github.com/youyou-myheart/fos/internal/cluster"
 	"github.com/youyou-myheart/fos/internal/metrics"
 	"github.com/youyou-myheart/fos/internal/qos"
@@ -181,6 +182,7 @@ type Service struct {
 	router      *cluster.PoolRouter
 	qos         *qos.Scheduler
 	metrics     *metrics.Registry
+	readCache   *cache.BlockCache
 	poolMounter func(PoolMountRequest) (storage.BlobStore, error)
 
 	packMu      sync.Mutex
@@ -195,10 +197,18 @@ func New(blobs storage.BlobStore) *Service {
 		router:      router,
 		qos:         qos.New(qos.Config{}, reg),
 		metrics:     reg,
+		readCache:   cache.NewBlockCache(cache.Config{}),
 		packers:     make(map[string]*poolPacker),
 		packMaxSize: defaultPackMaxObjBytes,
 	}
 }
+
+// ConfigureReadCache replaces the hot read-only block cache (e.g. with NVMe spillover dir).
+func (s *Service) ConfigureReadCache(cfg cache.Config) {
+	s.readCache = cache.NewBlockCache(cfg)
+}
+
+func (s *Service) ReadCache() *cache.BlockCache { return s.readCache }
 
 func (s *Service) RegisterPool(poolID string, bs storage.BlobStore) {
 	s.router.Register(poolID, bs)
@@ -238,6 +248,22 @@ func (s *Service) Handler() http.Handler {
 			"pools": s.router.PoolIDs(),
 			"stats": s.router.SnapshotStats(),
 		})
+	})
+
+	mux.HandleFunc("GET /v1/cache/stats", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if s.readCache == nil {
+			_ = json.NewEncoder(w).Encode(cache.Stats{})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(s.readCache.Stats())
+	})
+	mux.HandleFunc("POST /v1/cache/clear", func(w http.ResponseWriter, _ *http.Request) {
+		if s.readCache != nil {
+			s.readCache.Clear()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}` + "\n"))
 	})
 
 	// POST /v1/pools/mount — dynamically hot-mount an FStore or memory pool at runtime.
@@ -384,12 +410,24 @@ func (s *Service) Handler() http.Handler {
 			return
 		}
 
-		// Stream in bounded slices (512 KiB) so multi-GB reads never spike RAM.
+		// Stream in bounded slices (512 KiB) through the two-tier block cache + read-ahead.
+		blobTotal := offset + length
+		if sz, serr := bs.BlobSize(r.Context(), id); serr == nil {
+			blobTotal = sz
+		}
+		readSlice := func(ctx context.Context, off, ln int64) ([]byte, error) {
+			if s.readCache != nil && q.Get("nocache") != "1" {
+				return s.readCache.ReadRange(ctx, poolID, id, off, ln, blobTotal, func(c context.Context, bo, bl int64) ([]byte, error) {
+					return bs.ReadRange(c, id, bo, bl)
+				})
+			}
+			return bs.ReadRange(ctx, id, off, ln)
+		}
 		firstSlice := length
 		if firstSlice > defaultStreamSliceBytes {
 			firstSlice = defaultStreamSliceBytes
 		}
-		firstChunk, err := bs.ReadRange(r.Context(), id, offset, firstSlice)
+		firstChunk, err := readSlice(r.Context(), offset, firstSlice)
 		if errors.Is(err, storage.ErrNotFound) {
 			s.router.TrackEnd(poolID, false, 0, true)
 			http.Error(w, "blob not found", http.StatusNotFound)
@@ -421,7 +459,7 @@ func (s *Service) Handler() http.Handler {
 			if rem > defaultStreamSliceBytes {
 				rem = defaultStreamSliceBytes
 			}
-			chunk, rerr := bs.ReadRange(r.Context(), id, offset+written, rem)
+			chunk, rerr := readSlice(r.Context(), offset+written, rem)
 			if rerr != nil {
 				s.router.TrackEnd(poolID, false, written, true)
 				return

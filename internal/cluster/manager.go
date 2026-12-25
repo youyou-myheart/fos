@@ -52,21 +52,36 @@ type PoolMetrics struct {
 	LastScrapedUnix int64   `json:"last_scraped_unix"`
 }
 
+// BucketShardInfo mirrors an FStore elastic Pool's virtual-bucket shard interval.
+type BucketShardInfo struct {
+	ShardID        uint32 `json:"shard_id"`
+	BucketBegin    uint32 `json:"bucket_begin"`
+	BucketEnd      uint32 `json:"bucket_end"`
+	KVLogicalBytes uint64 `json:"kv_logical_bytes,omitempty"`
+	KVKeys         uint64 `json:"kv_keys,omitempty"`
+}
+
 // PoolConfig describes a logical FStore Pool belonging to a specific Cluster.
 type PoolConfig struct {
-	ID             string      `json:"id"` // Unique pool ID (e.g. "c1-std", "c2-ec42")
-	ClusterID      string      `json:"cluster_id"`
-	FStorePool     string      `json:"fstore_pool,omitempty"` // Underlying FStore pool/space name
-	StorageClass   string      `json:"storage_class"`         // STANDARD | STANDARD_IA | GLACIER_EC
-	ECScheme       string      `json:"ec_scheme,omitempty"`   // "", "4+2", "6+3"
-	Weight         int         `json:"weight"`                // Relative placement weight (default 100)
-	MaxUsedPercent float64     `json:"max_used_percent"`      // Write admission cap (default 90.0)
-	Draining       bool        `json:"draining,omitempty"`
-	ReadOnly       bool        `json:"read_only,omitempty"`
-	Disabled       bool        `json:"disabled,omitempty"`
-	Healthy        bool        `json:"healthy"`
-	Metrics        PoolMetrics `json:"metrics"`
-	UpdatedAt      int64       `json:"updated_at"`
+	ID                  string            `json:"id"` // Unique pool ID (e.g. "c1-std", "c2-ec42")
+	ClusterID           string            `json:"cluster_id"`
+	FStorePool          string            `json:"fstore_pool,omitempty"` // Underlying FStore pool/space name
+	StorageClass        string            `json:"storage_class"`         // STANDARD | STANDARD_IA | GLACIER_EC
+	ECScheme            string            `json:"ec_scheme,omitempty"`   // "", "4+2", "6+3"
+	Weight              int               `json:"weight"`                // Relative placement weight (default 100)
+	MaxUsedPercent      float64           `json:"max_used_percent"`      // Write admission cap (default 90.0)
+	MinShards           uint32            `json:"min_shards,omitempty"`
+	MaxShards           uint32            `json:"max_shards,omitempty"`
+	SplitThresholdBytes uint64            `json:"split_threshold_bytes,omitempty"`
+	MergeThresholdBytes uint64            `json:"merge_threshold_bytes,omitempty"`
+	RoutingEpoch        uint64            `json:"routing_epoch,omitempty"`
+	BucketShards        []BucketShardInfo `json:"bucket_shards,omitempty"`
+	Draining            bool              `json:"draining,omitempty"`
+	ReadOnly            bool              `json:"read_only,omitempty"`
+	Disabled            bool              `json:"disabled,omitempty"`
+	Healthy             bool              `json:"healthy"`
+	Metrics             PoolMetrics       `json:"metrics"`
+	UpdatedAt           int64             `json:"updated_at"`
 }
 
 // NormalizeStorageClass normalizes empty/lowercase S3 storage classes.

@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/youyou-myheart/fos/internal/auth"
+	"github.com/youyou-myheart/fos/internal/crypto"
+	"github.com/youyou-myheart/fos/internal/lease"
 	"github.com/youyou-myheart/fos/internal/metrics"
 	"github.com/youyou-myheart/fos/pkg/storage"
 )
@@ -30,6 +32,8 @@ const (
 	notificationPrefix = "fos/notifications/"
 	clusterPrefix      = "fos/clusters/"
 	poolPrefix         = "fos/pools/"
+	eventPrefix        = "fos/events/"
+	replicationPrefix  = "fos/replication/rules/"
 )
 
 type BucketQuota struct {
@@ -46,6 +50,7 @@ type Bucket struct {
 	Versioning        string      `json:"versioning,omitempty"` // "" | "Enabled" | "Suspended"
 	ObjectLockEnabled bool        `json:"object_lock_enabled,omitempty"`
 	Quota             BucketQuota `json:"quota,omitempty"`
+	CORS              []CORSRule  `json:"cors,omitempty"`
 }
 
 type BlobExtent struct {
@@ -59,20 +64,22 @@ type BlobExtent struct {
 }
 
 type ObjectMeta struct {
-	Bucket         string            `json:"bucket"`
-	Key            string            `json:"key"`
-	VersionID      string            `json:"version_id,omitempty"`
-	IsDeleteMarker bool              `json:"is_delete_marker,omitempty"`
-	Size           int64             `json:"size"`
-	ETag           string            `json:"etag"`
-	ChecksumCRC32C string            `json:"checksum_crc32c,omitempty"`
-	ChecksumSHA256 string            `json:"checksum_sha256,omitempty"`
-	RetainUntil    string            `json:"retain_until,omitempty"` // RFC3339 WORM retention timestamp
-	ContentType    string            `json:"content_type"`
-	UserMetadata   map[string]string `json:"user_metadata,omitempty"`
-	Extents        []BlobExtent      `json:"extents"`
-	LastModified   string            `json:"last_modified"`
-	StorageClass   string            `json:"storage_class,omitempty"` // STANDARD | STANDARD_IA | GLACIER_EC
+	Bucket         string                 `json:"bucket"`
+	Key            string                 `json:"key"`
+	VersionID      string                 `json:"version_id,omitempty"`
+	IsDeleteMarker bool                   `json:"is_delete_marker,omitempty"`
+	Size           int64                  `json:"size"`
+	ETag           string                 `json:"etag"`
+	ChecksumCRC32C string                 `json:"checksum_crc32c,omitempty"`
+	ChecksumSHA256 string                 `json:"checksum_sha256,omitempty"`
+	RetainUntil    string                 `json:"retain_until,omitempty"` // RFC3339 WORM retention timestamp
+	ContentType    string                 `json:"content_type"`
+	UserMetadata   map[string]string      `json:"user_metadata,omitempty"`
+	Tags           map[string]string      `json:"tags,omitempty"`
+	Encryption     *crypto.EncryptionMeta `json:"encryption,omitempty"`
+	Extents        []BlobExtent           `json:"extents"`
+	LastModified   string                 `json:"last_modified"`
+	StorageClass   string                 `json:"storage_class,omitempty"` // STANDARD | STANDARD_IA | GLACIER_EC
 }
 
 type PutObjectRequest struct {
@@ -125,15 +132,18 @@ type GCBatchEntry struct {
 // Service implements the fos-meta microservice backed by FStore KV.
 type Service struct {
 	kv         storage.KVStore
+	elector    *lease.Elector
 	metrics    *metrics.Registry
 	mpuSeq     atomic.Uint64
 	verSeq     atomic.Uint64
+	eventSeq   atomic.Uint64
 	notifyHTTP *http.Client
 }
 
 func New(kv storage.KVStore) *Service {
 	return &Service{
 		kv:         kv,
+		elector:    lease.NewElector(kv),
 		metrics:    metrics.New("fos-meta"),
 		notifyHTTP: &http.Client{Timeout: 3 * time.Second},
 	}
@@ -317,6 +327,7 @@ func (s *Service) PutObject(ctx context.Context, req PutObjectRequest) (ObjectMe
 		s.enqueueGCBlobs(ctx, prevObj.Extents)
 	}
 	s.metrics.Counter("fos_meta_objects_put_total").Add(1)
+	s.recordChangeEvent(ctx, "PUT", obj)
 	s.emitEvent(ctx, obj.Bucket, "s3:ObjectCreated:Put", obj)
 	return obj, nil
 }
@@ -355,6 +366,7 @@ func (s *Service) DeleteObject(ctx context.Context, bucket, key string) (bool, e
 			return false, err
 		}
 		s.metrics.Counter("fos_meta_objects_deleted_total").Add(1)
+		s.recordChangeEvent(ctx, "DELETE", dm)
 		s.emitEvent(ctx, bucket, "s3:ObjectRemoved:DeleteMarkerCreated", dm)
 		return true, nil
 	}
@@ -383,6 +395,7 @@ func (s *Service) DeleteObject(ctx context.Context, bucket, key string) (bool, e
 	}
 	s.enqueueGCBlobs(ctx, obj.Extents)
 	s.metrics.Counter("fos_meta_objects_deleted_total").Add(1)
+	s.recordChangeEvent(ctx, "DELETE", obj)
 	s.emitEvent(ctx, bucket, "s3:ObjectRemoved:Delete", obj)
 	return true, nil
 }

@@ -84,9 +84,12 @@ Groups & Commands:
   cluster list
   cluster add     --id=<id> --region=<r> --fmaster=<url> [--token=<tok>]
   pool    list
-  pool    add     --id=<id> --cluster=<cid> --class=<STANDARD|STANDARD_IA|GLACIER_EC> [--ec=4+2] [--weight=100] [--draining]
+  pool    add     --id=<id> --cluster=<cid> --class=<STANDARD|STANDARD_IA|GLACIER_EC> [--ec=4+2] [--weight=100] [--min-shards=1] [--max-shards=4] [--draining]
   pool    mount   --id=<id> --backend=<memory|fstore> [--master=<addr>] [--fstore-pool=<name>]
   pool    stats
+  pool    shards  [--fmaster=<admin-url>]
+  pool    split   --pool=<name> --shard=<id> [--fmaster=<admin-url>]
+  pool    merge   --pool=<name> --left=<id> --right=<id> [--fmaster=<admin-url>]
   quota   get     --bucket=<name>
   quota   set     --bucket=<name> --max-bytes=<N> --max-objects=<N>
   qos     get     [--service=data|gc|rebalancer]
@@ -95,6 +98,7 @@ Groups & Commands:
   iam     invalidate [--ak=<ak>]
   gc      run | compact | lifecycle
   rebalance plan | run | execute
+  obs     traces | audit | metering | cache [--gateway=<url>]
 `)
 	os.Exit(2)
 }
@@ -147,6 +151,34 @@ func main() {
 			doJSON(cfg, http.MethodGet, cfg.MetaURL+"/v1/pools", nil)
 		case "stats":
 			doJSON(cfg, http.MethodGet, cfg.DataURL+"/v1/pools/stats", nil)
+		case "shards":
+			fs := flag.NewFlagSet("pool shards", flag.ExitOnError)
+			fm := fs.String("fmaster", "", "")
+			_ = fs.Parse(rest)
+			u := cfg.RebalancerURL + "/v1/elastic/pools"
+			if *fm != "" {
+				u += "?fmaster=" + *fm
+			}
+			doJSON(cfg, http.MethodGet, u, nil)
+		case "split":
+			fs := flag.NewFlagSet("pool split", flag.ExitOnError)
+			fm := fs.String("fmaster", "", "")
+			pool := fs.String("pool", "", "")
+			shard := fs.Uint("shard", 0, "")
+			_ = fs.Parse(rest)
+			doJSON(cfg, http.MethodPost, cfg.RebalancerURL+"/v1/elastic/split", map[string]any{
+				"fmaster": *fm, "pool": *pool, "shard_id": *shard,
+			})
+		case "merge":
+			fs := flag.NewFlagSet("pool merge", flag.ExitOnError)
+			fm := fs.String("fmaster", "", "")
+			pool := fs.String("pool", "", "")
+			left := fs.Uint("left", 0, "")
+			right := fs.Uint("right", 0, "")
+			_ = fs.Parse(rest)
+			doJSON(cfg, http.MethodPost, cfg.RebalancerURL+"/v1/elastic/merge", map[string]any{
+				"fmaster": *fm, "pool": *pool, "left_shard_id": *left, "right_shard_id": *right,
+			})
 		case "add":
 			fs := flag.NewFlagSet("pool add", flag.ExitOnError)
 			id := fs.String("id", "", "")
@@ -154,10 +186,13 @@ func main() {
 			sc := fs.String("class", "STANDARD", "")
 			ec := fs.String("ec", "", "")
 			weight := fs.Int("weight", 100, "")
+			minShards := fs.Uint("min-shards", 0, "")
+			maxShards := fs.Uint("max-shards", 0, "")
 			draining := fs.Bool("draining", false, "")
 			_ = fs.Parse(rest)
 			doJSON(cfg, http.MethodPost, cfg.MetaURL+"/v1/pools", map[string]any{
 				"id": *id, "cluster_id": *cid, "storage_class": *sc, "ec_scheme": *ec,
+				"min_shards": *minShards, "max_shards": *maxShards,
 				"weight": *weight, "draining": *draining, "healthy": true,
 			})
 		case "mount":
@@ -251,6 +286,23 @@ func main() {
 			doJSON(cfg, http.MethodPost, cfg.RebalancerURL+"/v1/run-once", nil)
 		case "execute":
 			doJSON(cfg, http.MethodPost, cfg.RebalancerURL+"/v1/execute", nil)
+		default:
+			usage()
+		}
+	case "obs":
+		fs := flag.NewFlagSet("obs", flag.ExitOnError)
+		gw := fs.String("gateway", defaultEnv("FOS_GATEWAY_URL", "http://127.0.0.1:9100"), "")
+		_ = fs.Parse(rest)
+		gwURL := strings.TrimRight(*gw, "/")
+		switch cmd {
+		case "traces":
+			doJSON(cfg, http.MethodGet, gwURL+"/v1/traces", nil)
+		case "audit":
+			doJSON(cfg, http.MethodGet, gwURL+"/v1/audit", nil)
+		case "metering":
+			doJSON(cfg, http.MethodGet, gwURL+"/v1/metering", nil)
+		case "cache":
+			doJSON(cfg, http.MethodGet, cfg.DataURL+"/v1/cache/stats", nil)
 		default:
 			usage()
 		}

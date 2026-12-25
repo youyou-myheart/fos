@@ -14,6 +14,7 @@ import (
 	"github.com/youyou-myheart/fos/internal/auth"
 	"github.com/youyou-myheart/fos/internal/cluster"
 	"github.com/youyou-myheart/fos/internal/data"
+	"github.com/youyou-myheart/fos/internal/lease"
 	"github.com/youyou-myheart/fos/internal/meta"
 	"github.com/youyou-myheart/fos/internal/metrics"
 	"github.com/youyou-myheart/fos/internal/qos"
@@ -48,18 +49,35 @@ type Plan struct {
 }
 
 type ExecuteSummary struct {
-	RebalancedObjects int `json:"rebalanced_objects"`
-	TieredObjects     int `json:"tiered_objects"`
+	RebalancedObjects int   `json:"rebalanced_objects"`
+	TieredObjects     int   `json:"tiered_objects"`
+	ElasticSplits     int   `json:"elastic_splits,omitempty"`
+	ElasticMerges     int   `json:"elastic_merges,omitempty"`
 	BytesMoved        int64 `json:"bytes_moved"`
-	Errors            int `json:"errors"`
+	SkippedStandby    bool  `json:"skipped_standby,omitempty"`
+	Errors            int   `json:"errors"`
+}
+
+// ElasticPoolSnapshot mirrors FStore FMaster GET /v1/ops/pools.
+type ElasticPoolSnapshot struct {
+	Name                string                    `json:"name"`
+	ID                  uint64                    `json:"id"`
+	Space               string                    `json:"space"`
+	MinShards           uint32                    `json:"min_shards"`
+	MaxShards           uint32                    `json:"max_shards"`
+	RoutingEpoch        uint64                    `json:"routing_epoch"`
+	SplitThresholdBytes uint64                    `json:"split_threshold_bytes"`
+	MergeThresholdBytes uint64                    `json:"merge_threshold_bytes"`
+	BucketShards        []cluster.BucketShardInfo `json:"bucket_shards"`
 }
 
 // Service implements the fos-rebalancer microservice:
 // - Scrapes 1..N FStore FMaster Admin endpoints + fos-data pool traffic stats
 // - Pushes live capacity & QPS/bandwidth telemetry into fos-meta Pool Registry
 // - Computes capacity/traffic skew plans across servers, pools, and clusters
+// - Integrates with FStore elastic virtual-bucket Pool Split/Merge (/v1/ops/pools)
 // - Actively executes closed-loop cross-pool rebalancing & cold-to-EC tiering
-//   under P2/P3 QoS throttling.
+//   under P2/P3 QoS throttling, coordinated via distributed leader lease.
 type Service struct {
 	fmasterAdminURL string
 	adminToken      string
@@ -69,6 +87,8 @@ type Service struct {
 	client          *http.Client
 	qos             *qos.Scheduler
 	metrics         *metrics.Registry
+	holderID        string
+	leaseTTL        time.Duration
 	mu              sync.RWMutex
 	lastPlan        Plan
 }
@@ -93,6 +113,128 @@ func (s *Service) ConfigureEndpoints(metaURL, dataURL string) {
 	s.metaURL = strings.TrimRight(metaURL, "/")
 	s.dataURL = strings.TrimRight(dataURL, "/")
 	s.mu.Unlock()
+}
+
+// EnableLeaderElection enables Active-Standby HA coordination via fos-meta distributed leases.
+func (s *Service) EnableLeaderElection(holderID string, ttl time.Duration) {
+	s.mu.Lock()
+	s.holderID = holderID
+	if ttl <= 0 {
+		ttl = 10 * time.Second
+	}
+	s.leaseTTL = ttl
+	s.mu.Unlock()
+}
+
+func (s *Service) tryAcquireLeadership(ctx context.Context) (bool, error) {
+	s.mu.RLock()
+	holder := s.holderID
+	ttl := s.leaseTTL
+	metaURL := s.metaURL
+	s.mu.RUnlock()
+	if holder == "" || metaURL == "" {
+		return true, nil
+	}
+	lc := lease.NewMetaClient(metaURL, s.client)
+	_, ok, err := lc.Acquire(ctx, "fos-rebalancer-leader", holder, ttl)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		s.metrics.Counter("fos_rebalancer_standby_skips_total").Add(1)
+	}
+	return ok, nil
+}
+
+// ScrapeElasticPools queries FStore FMaster's GET /v1/ops/pools endpoint.
+func (s *Service) ScrapeElasticPools(ctx context.Context, adminURL, token string) ([]ElasticPoolSnapshot, error) {
+	if adminURL == "" {
+		adminURL = s.fmasterAdminURL
+		token = s.adminToken
+	}
+	if adminURL == "" {
+		return nil, nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(adminURL, "/")+"/v1/ops/pools", nil)
+	if err != nil {
+		return nil, err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fmaster /v1/ops/pools returned %d", resp.StatusCode)
+	}
+	var payload struct {
+		Pools []ElasticPoolSnapshot `json:"pools"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, err
+	}
+	return payload.Pools, nil
+}
+
+// TriggerPoolSplit invokes FStore FMaster POST /v1/ops/pool/split.
+func (s *Service) TriggerPoolSplit(ctx context.Context, adminURL, token, pool string, shardID uint32) (map[string]any, error) {
+	if adminURL == "" {
+		adminURL = s.fmasterAdminURL
+		token = s.adminToken
+	}
+	body, _ := json.Marshal(map[string]any{"pool": pool, "shard_id": shardID})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(adminURL, "/")+"/v1/ops/pool/split", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("fmaster pool split failed: %d", resp.StatusCode)
+	}
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	s.metrics.Counter("fos_rebalancer_elastic_splits_total").Add(1)
+	return out, nil
+}
+
+// TriggerPoolMerge invokes FStore FMaster POST /v1/ops/pool/merge.
+func (s *Service) TriggerPoolMerge(ctx context.Context, adminURL, token, pool string, leftShard, rightShard uint32) (map[string]any, error) {
+	if adminURL == "" {
+		adminURL = s.fmasterAdminURL
+		token = s.adminToken
+	}
+	body, _ := json.Marshal(map[string]any{"pool": pool, "left_shard_id": leftShard, "right_shard_id": rightShard})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(adminURL, "/")+"/v1/ops/pool/merge", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("fmaster pool merge failed: %d", resp.StatusCode)
+	}
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	s.metrics.Counter("fos_rebalancer_elastic_merges_total").Add(1)
+	return out, nil
 }
 
 func (s *Service) QoS() *qos.Scheduler { return s.qos }
@@ -592,6 +734,14 @@ func (s *Service) Handler() http.Handler {
 		_ = json.NewEncoder(w).Encode(p)
 	})
 	mux.HandleFunc("POST /v1/execute", func(w http.ResponseWriter, r *http.Request) {
+		if ok, err := s.tryAcquireLeadership(r.Context()); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		} else if !ok {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(ExecuteSummary{SkippedStandby: true})
+			return
+		}
 		res, err := s.ExecuteOnce(r.Context(), 32)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
@@ -599,6 +749,52 @@ func (s *Service) Handler() http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(res)
+	})
+	mux.HandleFunc("GET /v1/elastic/pools", func(w http.ResponseWriter, r *http.Request) {
+		pools, err := s.ScrapeElasticPools(r.Context(), r.URL.Query().Get("fmaster"), s.adminToken)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"pools": pools})
+	})
+	mux.HandleFunc("POST /v1/elastic/split", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			FMaster string `json:"fmaster"`
+			Pool    string `json:"pool"`
+			ShardID uint32 `json:"shard_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Pool == "" || req.ShardID == 0 {
+			http.Error(w, "pool and shard_id required", http.StatusBadRequest)
+			return
+		}
+		out, err := s.TriggerPoolSplit(r.Context(), req.FMaster, s.adminToken, req.Pool, req.ShardID)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
+	})
+	mux.HandleFunc("POST /v1/elastic/merge", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			FMaster      string `json:"fmaster"`
+			Pool         string `json:"pool"`
+			LeftShardID  uint32 `json:"left_shard_id"`
+			RightShardID uint32 `json:"right_shard_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Pool == "" || req.LeftShardID == 0 || req.RightShardID == 0 {
+			http.Error(w, "pool, left_shard_id and right_shard_id required", http.StatusBadRequest)
+			return
+		}
+		out, err := s.TriggerPoolMerge(r.Context(), req.FMaster, s.adminToken, req.Pool, req.LeftShardID, req.RightShardID)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
 	})
 	return auth.Wrap("", mux)
 }

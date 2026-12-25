@@ -17,8 +17,9 @@
 | `fos-data` | `:9102` | 多 FStore 集群/多 Pool `PoolRouter`、流式 Blob 读写、小对象 `poolPacker` 聚合、跨 Pool 服务端拷贝、4 级 QoS 执行 | 无状态水平扩展（HPA） |
 | `fos-iam` | `:9104` | AK/SK 凭证管理、AWS SigV4 请求头与 Presigned URL 验签、TTL LRU 缓存与热吊销 | 无状态水平扩展 |
 | `fos-gc` | `:9103` | 多 Pool 孤儿/已删 Blob 回收、Lifecycle 过期对象与超期 MPU 清理、小对象 Pack Blob 闭环 Compaction | 后台 Worker |
-| `fos-rebalancer` | `:9105` | 多 FStore 集群 FMaster 容量采集、`fos-data` 流量采集、容量/热点倾斜计算、闭环跨 Pool 均衡与冷热 EC 分层 | 后台 Worker |
-| `fosctl` | CLI | 统一运维管控客户端（Cluster/Pool/Quota/QoS/IAM/GC/Rebalance） | 运维工具 |
+| `fos-rebalancer` | `:9105` | 多 FStore 集群 FMaster 容量采集、`fos-data` 流量采集、容量/热点倾斜计算、闭环跨 Pool 均衡、冷热 EC 分层、FStore 弹性虚拟桶 Split/Merge 联动 | 后台 Worker（租约 HA） |
+| `fos-replicator` | `:9106` | 订阅 `fos-meta` 持久化变更事件流（`/v1/events`），执行跨集群/跨地域异步对象复制（CRR/SRR） | 后台 Worker（租约 HA） |
+| `fosctl` | CLI | 统一运维管控客户端（Cluster/Pool/Elastic Shards/Quota/QoS/IAM/GC/Rebalance/Observability） | 运维工具 |
 
 所有微服务统一暴露 `GET /healthz`、`GET /readyz` 与 Prometheus `GET /metrics`。
 

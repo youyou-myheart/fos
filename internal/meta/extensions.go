@@ -862,4 +862,5 @@ func (s *Service) registerExtensions(mux *http.ServeMux) {
 		}
 		writeJSON(w, http.StatusOK, picked)
 	})
+	s.registerFeatureRoutes(mux)
 }
