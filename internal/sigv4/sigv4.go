@@ -270,15 +270,57 @@ func SignRequest(req *http.Request, accessKey, secret, region, service, amzDate,
 }
 
 // ChunkedReader decodes AWS SigV4 STREAMING-AWS4-HMAC-SHA256-PAYLOAD bodies on
-// the fly without buffering the entire upload in memory.
+// the fly without buffering the entire upload in memory. When verify=true, it
+// also verifies the HMAC-SHA256 chunk-signature chain on every chunk.
 type ChunkedReader struct {
-	br        *bufio.Reader
-	remaining int64
-	eof       bool
+	br         *bufio.Reader
+	remaining  int64
+	eof        bool
+	verify     bool
+	signingKey []byte
+	amzDate    string
+	scope      string
+	prevSig    string
+	curSig     string
+	curHasher  io.Writer
+	curHash    []byte
+	chunkHash  interface {
+		Write([]byte) (int, error)
+		Sum([]byte) []byte
+		Reset()
+	}
 }
 
 func NewChunkedReader(r io.Reader) *ChunkedReader {
 	return &ChunkedReader{br: bufio.NewReaderSize(r, 64*1024)}
+}
+
+// NewVerifyingChunkedReader decodes and verifies every chunk's HMAC-SHA256
+// signature chain against AWS4-HMAC-SHA256-PAYLOAD.
+func NewVerifyingChunkedReader(r io.Reader, seedSig string, signingKey []byte, amzDate, scope string) *ChunkedReader {
+	return &ChunkedReader{
+		br:         bufio.NewReaderSize(r, 64*1024),
+		verify:     true,
+		signingKey: signingKey,
+		amzDate:    amzDate,
+		scope:      scope,
+		prevSig:    strings.ToLower(seedSig),
+		chunkHash:  sha256.New(),
+	}
+}
+
+// ComputeChunkSignature computes the expected AWS SigV4 chunk signature.
+func ComputeChunkSignature(signingKey []byte, amzDate, scope, prevSig, chunkSHA256Hex string) string {
+	emptyHash := sha256Hex("")
+	stringToSign := strings.Join([]string{
+		"AWS4-HMAC-SHA256-PAYLOAD",
+		amzDate,
+		scope,
+		prevSig,
+		emptyHash,
+		chunkSHA256Hex,
+	}, "\n")
+	return hex.EncodeToString(hmacSHA256(signingKey, stringToSign))
 }
 
 func (c *ChunkedReader) Read(p []byte) (int, error) {
@@ -295,27 +337,52 @@ func (c *ChunkedReader) Read(p []byte) (int, error) {
 			continue
 		}
 		hexPart := line
+		chunkSig := ""
 		if idx := strings.IndexByte(line, ';'); idx >= 0 {
 			hexPart = line[:idx]
+			rest := line[idx+1:]
+			if sIdx := strings.Index(rest, "chunk-signature="); sIdx >= 0 {
+				chunkSig = strings.ToLower(strings.TrimSpace(rest[sIdx+len("chunk-signature="):]))
+			}
 		}
 		sz, err := strconv.ParseInt(strings.TrimSpace(hexPart), 16, 64)
 		if err != nil || sz < 0 {
 			return 0, fmt.Errorf("invalid aws-chunked size %q", hexPart)
 		}
 		if sz == 0 {
+			if c.verify && chunkSig != "" {
+				expected := ComputeChunkSignature(c.signingKey, c.amzDate, c.scope, c.prevSig, sha256Hex(""))
+				if !hmac.Equal([]byte(expected), []byte(chunkSig)) {
+					return 0, errors.New("aws-chunked final signature mismatch")
+				}
+			}
 			c.eof = true
 			return 0, io.EOF
 		}
 		c.remaining = sz
+		c.curSig = chunkSig
+		if c.verify {
+			c.chunkHash.Reset()
+		}
 	}
 	toRead := len(p)
 	if int64(toRead) > c.remaining {
 		toRead = int(c.remaining)
 	}
 	n, err := c.br.Read(p[:toRead])
+	if c.verify && n > 0 {
+		_, _ = c.chunkHash.Write(p[:n])
+	}
 	c.remaining -= int64(n)
 	if c.remaining == 0 && err == nil {
-		// Consume trailing CRLF after chunk payload.
+		if c.verify && c.curSig != "" {
+			chunkHex := hex.EncodeToString(c.chunkHash.Sum(nil))
+			expected := ComputeChunkSignature(c.signingKey, c.amzDate, c.scope, c.prevSig, chunkHex)
+			if !hmac.Equal([]byte(expected), []byte(c.curSig)) {
+				return n, errors.New("aws-chunked signature mismatch")
+			}
+			c.prevSig = c.curSig
+		}
 		b1, e1 := c.br.ReadByte()
 		if e1 == nil && b1 == '\r' {
 			_, _ = c.br.ReadByte()

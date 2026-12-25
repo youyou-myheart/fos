@@ -1,0 +1,41 @@
+image:
+  repository: ghcr.io/youyou-myheart/fos
+  tag: latest
+  pullPolicy: IfNotPresent
+
+internalToken: ""
+fstore:
+  backend: fstore
+  master: "fmaster.fstore.svc:18000"
+  pool: "fos-pool"
+  masterAdmin: "http://fmaster.fstore.svc:18080"
+  poolsConfig: ""
+
+gateway:
+  replicas: 2
+  hpa:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 16
+    targetCPUUtilizationPercentage: 70
+
+data:
+  replicas: 2
+  hpa:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 16
+    targetCPUUtilizationPercentage: 70
+
+meta:
+  replicas: 2
+iam:
+  replicas: 2
+gc:
+  replicas: 1
+  interval: "30s"
+rebalancer:
+  replicas: 1
+  interval: "60s"
+  autoExecute: true
+  skewThresholdPct: "15.0"

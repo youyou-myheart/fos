@@ -31,6 +31,14 @@ func main() {
 	if metaURL := os.Getenv("FOS_META_URL"); metaURL != "" {
 		svc.ConfigureEndpoints(metaURL, os.Getenv("FOS_DATA_URL"))
 	}
+	loopCtx, loopCancel := context.WithCancel(context.Background())
+	defer loopCancel()
+	if ivStr := os.Getenv("FOS_REBALANCE_INTERVAL"); ivStr != "" {
+		if iv, err := time.ParseDuration(ivStr); err == nil && iv > 0 {
+			autoExec := os.Getenv("FOS_REBALANCE_AUTO_EXECUTE") == "true" || os.Getenv("FOS_REBALANCE_AUTO_EXECUTE") == "1"
+			svc.StartLoop(loopCtx, iv, autoExec)
+		}
+	}
 	srv := &http.Server{Addr: listen, Handler: svc.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		log.Printf("fos-rebalancer listening on %s (threshold=%.1f%%)", listen, thresh)

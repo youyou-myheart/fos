@@ -1,7 +1,7 @@
 .PHONY: all build test clean
 
 BIN_DIR ?= bin
-SERVICES := fos-gateway fos-meta fos-data fos-iam fos-gc fos-rebalancer
+SERVICES := fos-gateway fos-meta fos-data fos-iam fos-gc fos-rebalancer fosctl
 
 all: build
 

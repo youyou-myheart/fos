@@ -1,0 +1,6 @@
+apiVersion: v2
+name: fos
+description: Cloud-native 6-microservice S3 Object Storage backed by FStore
+type: application
+version: 0.2.0
+appVersion: "0.2.0"

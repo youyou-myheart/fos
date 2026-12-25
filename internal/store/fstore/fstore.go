@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,11 +27,14 @@ type Options struct {
 }
 
 type Backend struct {
-	client     *fsdk.Client
-	group      *fsdk.Group
-	blockBytes int
-	reqSeq     atomic.Uint64
-	blobSeq    atomic.Uint64
+	client      *fsdk.Client
+	routePrefix string
+	sysGroup    *fsdk.Group
+	groupMu     sync.RWMutex
+	bktGroups   map[string]*fsdk.Group
+	blockBytes  int
+	reqSeq      atomic.Uint64
+	blobSeq     atomic.Uint64
 }
 
 func Open(o Options) (*Backend, error) {
@@ -59,10 +64,48 @@ func Open(o Options) (*Backend, error) {
 		route = "fos-v1"
 	}
 	return &Backend{
-		client:     c,
-		group:      c.Group([]byte(route)),
-		blockBytes: block,
+		client:      c,
+		routePrefix: route,
+		sysGroup:    c.Group([]byte(route)),
+		bktGroups:   make(map[string]*fsdk.Group),
+		blockBytes:  block,
 	}, nil
+}
+
+// extractBucketShard returns the bucket name for per-bucket sharded keys
+// ("fos/objects/{bucket}/..." or "fos/versions/{bucket}/..."), allowing every
+// Bucket to hash independently across all FMeta Shards.
+func extractBucketShard(key string) string {
+	for _, pfx := range []string{"fos/objects/", "fos/versions/"} {
+		if strings.HasPrefix(key, pfx) {
+			rest := strings.TrimPrefix(key, pfx)
+			if idx := strings.IndexByte(rest, '/'); idx > 0 {
+				return rest[:idx]
+			}
+		}
+	}
+	return ""
+}
+
+func (b *Backend) groupForKey(key string) *fsdk.Group {
+	bucket := extractBucketShard(key)
+	if bucket == "" {
+		return b.sysGroup
+	}
+	b.groupMu.RLock()
+	g, ok := b.bktGroups[bucket]
+	b.groupMu.RUnlock()
+	if ok {
+		return g
+	}
+	b.groupMu.Lock()
+	defer b.groupMu.Unlock()
+	if g, ok := b.bktGroups[bucket]; ok {
+		return g
+	}
+	g = b.client.Group([]byte(b.routePrefix + "-bkt-" + bucket))
+	b.bktGroups[bucket] = g
+	return g
 }
 
 func (b *Backend) nextReqID(prefix string) string {
@@ -70,11 +113,11 @@ func (b *Backend) nextReqID(prefix string) string {
 }
 
 func (b *Backend) Get(ctx context.Context, key string) ([]byte, bool, error) {
-	return b.group.Get(ctx, []byte(key))
+	return b.groupForKey(key).Get(ctx, []byte(key))
 }
 
 func (b *Backend) Put(ctx context.Context, key string, value []byte) error {
-	_, err := b.group.Write(ctx, b.nextReqID("put"), []fsdk.Mutation{
+	_, err := b.groupForKey(key).Write(ctx, b.nextReqID("put"), []fsdk.Mutation{
 		{Key: []byte(key), Value: value},
 	})
 	return err
@@ -82,7 +125,7 @@ func (b *Backend) Put(ctx context.Context, key string, value []byte) error {
 
 func (b *Backend) PutIfAbsent(ctx context.Context, key string, value []byte) error {
 	exists := false
-	res, err := b.group.ConditionalWrite(ctx, b.nextReqID("cas-new"),
+	res, err := b.groupForKey(key).ConditionalWrite(ctx, b.nextReqID("cas-new"),
 		[]fsdk.Compare{{Key: []byte(key), Exists: &exists}},
 		[]fsdk.Mutation{{Key: []byte(key), Value: value}},
 		nil,
@@ -108,7 +151,7 @@ func (b *Backend) CompareAndSwap(ctx context.Context, key string, expected, next
 		cmp.Value = expected
 		cmp.CompareValue = true
 	}
-	res, err := b.group.ConditionalWrite(ctx, b.nextReqID("cas"),
+	res, err := b.groupForKey(key).ConditionalWrite(ctx, b.nextReqID("cas"),
 		[]fsdk.Compare{cmp},
 		[]fsdk.Mutation{{Key: []byte(key), Value: next}},
 		nil,
@@ -123,13 +166,13 @@ func (b *Backend) CompareAndSwap(ctx context.Context, key string, expected, next
 }
 
 func (b *Backend) Delete(ctx context.Context, key string) error {
-	_, err := b.group.Write(ctx, b.nextReqID("del"), []fsdk.Mutation{
+	_, err := b.groupForKey(key).Write(ctx, b.nextReqID("del"), []fsdk.Mutation{
 		{Key: []byte(key), Delete: true},
 	})
 	return err
 }
 
-func (b *Backend) Scan(ctx context.Context, prefix, after string, limit int) ([]storage.KVEntry, bool, error) {
+func (b *Backend) scanGroup(ctx context.Context, grp *fsdk.Group, prefix, after string, limit int) ([]storage.KVEntry, bool, error) {
 	if limit <= 0 {
 		limit = 1000
 	}
@@ -148,7 +191,7 @@ func (b *Backend) Scan(ctx context.Context, prefix, after string, limit int) ([]
 		if pageLimit > fstoreMaxPage {
 			pageLimit = fstoreMaxPage
 		}
-		res, err := b.group.Scan(ctx, fsdk.ScanOptions{
+		res, err := grp.Scan(ctx, fsdk.ScanOptions{
 			Prefix: []byte(prefix),
 			Start:  startBytes,
 			Cursor: cursor,
@@ -174,6 +217,38 @@ func (b *Backend) Scan(ctx context.Context, prefix, after string, limit int) ([]
 		cursor = res.Cursor
 	}
 	return out, more, nil
+}
+
+func (b *Backend) Scan(ctx context.Context, prefix, after string, limit int) ([]storage.KVEntry, bool, error) {
+	if limit <= 0 {
+		limit = 1000
+	}
+	// Cross-bucket scan (e.g. rebalancer/tiering scanning "fos/objects/"):
+	// fan out across each bucket's independent FMeta Shard group.
+	if prefix == "fos/objects/" || prefix == "fos/versions/" {
+		buckets, _, err := b.scanGroup(ctx, b.sysGroup, "fos/buckets/", "", 1000)
+		if err != nil {
+			return nil, false, err
+		}
+		var out []storage.KVEntry
+		for _, bk := range buckets {
+			bktName := strings.TrimPrefix(bk.Key, "fos/buckets/")
+			if bktName == "" {
+				continue
+			}
+			bktPrefix := prefix + bktName + "/"
+			part, more, serr := b.scanGroup(ctx, b.groupForKey(bktPrefix), bktPrefix, after, limit-len(out))
+			if serr != nil {
+				return nil, false, serr
+			}
+			out = append(out, part...)
+			if len(out) >= limit {
+				return out[:limit], more || len(buckets) > 1, nil
+			}
+		}
+		return out, false, nil
+	}
+	return b.scanGroup(ctx, b.groupForKey(prefix), prefix, after, limit)
 }
 
 func (b *Backend) PutBlob(ctx context.Context, r io.Reader) (storage.BlobInfo, error) {

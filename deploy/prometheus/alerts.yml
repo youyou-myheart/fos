@@ -1,0 +1,27 @@
+groups:
+  - name: fos-object-storage-alerts
+    rules:
+      - alert: FosPoolCapacityHigh
+        expr: fos_rebalancer_skew_percent_x100 / 100 > 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "FOS cluster/pool capacity skew exceeds 20%"
+          description: "Run `fosctl rebalance execute` or inspect `fosctl rebalance plan`."
+
+      - alert: FosQoSBackgroundThrottledHeavy
+        expr: rate(fos_qos_throttled_p3_background_total[5m]) > 50
+        for: 5m
+        labels:
+          severity: info
+        annotations:
+          summary: "FOS background GC/compaction is heavily yielding to foreground S3 traffic"
+
+      - alert: FosIAMAuthDeniedSpike
+        expr: rate(fos_iam_verify_denied_total[5m]) > 25
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High rate of denied S3 SigV4 authentication requests on fos-iam"

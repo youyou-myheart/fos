@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/youyou-myheart/fos/internal/auth"
 	"github.com/youyou-myheart/fos/internal/metrics"
 	"github.com/youyou-myheart/fos/pkg/storage"
 )
@@ -31,11 +32,20 @@ const (
 	poolPrefix         = "fos/pools/"
 )
 
+type BucketQuota struct {
+	MaxBytes    int64 `json:"max_bytes,omitempty"`    // 0 = unlimited
+	MaxObjects  int64 `json:"max_objects,omitempty"`  // 0 = unlimited
+	UsedBytes   int64 `json:"used_bytes,omitempty"`
+	ObjectCount int64 `json:"object_count,omitempty"`
+}
+
 type Bucket struct {
-	Name       string `json:"name"`
-	Owner      string `json:"owner"`
-	CreatedAt  string `json:"created_at"`
-	Versioning string `json:"versioning,omitempty"` // "" | "Enabled" | "Suspended"
+	Name              string      `json:"name"`
+	Owner             string      `json:"owner"`
+	CreatedAt         string      `json:"created_at"`
+	Versioning        string      `json:"versioning,omitempty"` // "" | "Enabled" | "Suspended"
+	ObjectLockEnabled bool        `json:"object_lock_enabled,omitempty"`
+	Quota             BucketQuota `json:"quota,omitempty"`
 }
 
 type BlobExtent struct {
@@ -55,6 +65,9 @@ type ObjectMeta struct {
 	IsDeleteMarker bool              `json:"is_delete_marker,omitempty"`
 	Size           int64             `json:"size"`
 	ETag           string            `json:"etag"`
+	ChecksumCRC32C string            `json:"checksum_crc32c,omitempty"`
+	ChecksumSHA256 string            `json:"checksum_sha256,omitempty"`
+	RetainUntil    string            `json:"retain_until,omitempty"` // RFC3339 WORM retention timestamp
 	ContentType    string            `json:"content_type"`
 	UserMetadata   map[string]string `json:"user_metadata,omitempty"`
 	Extents        []BlobExtent      `json:"extents"`
@@ -246,6 +259,9 @@ func (s *Service) PutObject(ctx context.Context, req PutObjectRequest) (ObjectMe
 	if prevExists {
 		_ = json.Unmarshal(prevRaw, &prevObj)
 	}
+	if prevExists && !prevObj.IsDeleteMarker && isObjectLocked(prevObj) && b.Versioning != "Enabled" {
+		return ObjectMeta{}, storage.ErrLocked
+	}
 	if req.IfNoneMatch == "*" && prevExists && !prevObj.IsDeleteMarker {
 		return ObjectMeta{}, storage.ErrConflict
 	}
@@ -254,6 +270,19 @@ func (s *Service) PutObject(ctx context.Context, req PutObjectRequest) (ObjectMe
 		if !prevExists || prevObj.IsDeleteMarker || strings.Trim(prevObj.ETag, `"`) != want {
 			return ObjectMeta{}, storage.ErrConflict
 		}
+	}
+	// Enforce Bucket Quota (MaxBytes / MaxObjects).
+	deltaBytes := obj.Size
+	deltaObjs := int64(1)
+	if prevExists && !prevObj.IsDeleteMarker && b.Versioning != "Enabled" {
+		deltaBytes -= prevObj.Size
+		deltaObjs = 0
+	}
+	if b.Quota.MaxBytes > 0 && b.Quota.UsedBytes+deltaBytes > b.Quota.MaxBytes {
+		return ObjectMeta{}, storage.ErrQuotaExceeded
+	}
+	if b.Quota.MaxObjects > 0 && b.Quota.ObjectCount+deltaObjs > b.Quota.MaxObjects {
+		return ObjectMeta{}, storage.ErrQuotaExceeded
 	}
 	nextRaw, err := json.Marshal(obj)
 	if err != nil {
@@ -270,6 +299,19 @@ func (s *Service) PutObject(ctx context.Context, req PutObjectRequest) (ObjectMe
 	}
 	if err := s.kv.CompareAndSwap(ctx, k, expected, nextRaw); err != nil {
 		return ObjectMeta{}, err
+	}
+	if b.Quota.MaxBytes > 0 || b.Quota.MaxObjects > 0 {
+		b.Quota.UsedBytes += deltaBytes
+		b.Quota.ObjectCount += deltaObjs
+		if b.Quota.UsedBytes < 0 {
+			b.Quota.UsedBytes = 0
+		}
+		if b.Quota.ObjectCount < 0 {
+			b.Quota.ObjectCount = 0
+		}
+		if bRaw, merr := json.Marshal(b); merr == nil {
+			_ = s.kv.Put(ctx, bucketPrefix+b.Name, bRaw)
+		}
 	}
 	if prevExists && b.Versioning != "Enabled" {
 		s.enqueueGCBlobs(ctx, prevObj.Extents)
@@ -320,8 +362,24 @@ func (s *Service) DeleteObject(ctx context.Context, bucket, key string) (bool, e
 	if err != nil || !ok {
 		return false, err
 	}
+	if isObjectLocked(obj) {
+		return false, storage.ErrLocked
+	}
 	if err := s.kv.Delete(ctx, objectKey(bucket, key)); err != nil {
 		return false, err
+	}
+	if b.Quota.MaxBytes > 0 || b.Quota.MaxObjects > 0 {
+		b.Quota.UsedBytes -= obj.Size
+		b.Quota.ObjectCount--
+		if b.Quota.UsedBytes < 0 {
+			b.Quota.UsedBytes = 0
+		}
+		if b.Quota.ObjectCount < 0 {
+			b.Quota.ObjectCount = 0
+		}
+		if bRaw, merr := json.Marshal(b); merr == nil {
+			_ = s.kv.Put(ctx, bucketPrefix+b.Name, bRaw)
+		}
 	}
 	s.enqueueGCBlobs(ctx, obj.Extents)
 	s.metrics.Counter("fos_meta_objects_deleted_total").Add(1)
@@ -637,6 +695,14 @@ func (s *Service) Handler() http.Handler {
 			http.Error(w, "precondition failed", http.StatusPreconditionFailed)
 			return
 		}
+		if errors.Is(err, storage.ErrQuotaExceeded) {
+			http.Error(w, "bucket quota exceeded", http.StatusInsufficientStorage)
+			return
+		}
+		if errors.Is(err, storage.ErrLocked) {
+			http.Error(w, "object is locked (WORM)", http.StatusForbidden)
+			return
+		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -657,6 +723,10 @@ func (s *Service) Handler() http.Handler {
 	})
 	mux.HandleFunc("DELETE /v1/objects/{bucket}/{key...}", func(w http.ResponseWriter, r *http.Request) {
 		_, err := s.DeleteObject(r.Context(), r.PathValue("bucket"), r.PathValue("key"))
+		if errors.Is(err, storage.ErrLocked) {
+			http.Error(w, "object is locked (WORM)", http.StatusForbidden)
+			return
+		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -768,7 +838,7 @@ func (s *Service) Handler() http.Handler {
 		w.WriteHeader(http.StatusOK)
 	})
 	s.registerExtensions(mux)
-	return mux
+	return auth.Wrap("", mux)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

@@ -1,0 +1,51 @@
+{{- range $svc := list "gateway" "meta" "data" "iam" "gc" "rebalancer" }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fos-{{ $svc }}
+  labels:
+    app: fos-{{ $svc }}
+spec:
+  replicas: {{ (index $.Values $svc).replicas | default 1 }}
+  selector:
+    matchLabels:
+      app: fos-{{ $svc }}
+  template:
+    metadata:
+      labels:
+        app: fos-{{ $svc }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: fos-{{ $svc }}
+          image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag }}"
+          command: ["/usr/local/bin/fos-{{ $svc }}"]
+          env:
+            - name: FOS_BACKEND
+              value: "{{ $.Values.fstore.backend }}"
+            - name: FSTORE_MASTER
+              value: "{{ $.Values.fstore.master }}"
+            - name: FSTORE_POOL
+              value: "{{ $.Values.fstore.pool }}"
+            - name: FSTORE_MASTER_ADMIN
+              value: "{{ $.Values.fstore.masterAdmin }}"
+            - name: FOS_META_URL
+              value: "http://fos-meta:9101"
+            - name: FOS_DATA_URL
+              value: "http://fos-data:9102"
+            - name: FOS_IAM_URL
+              value: "http://fos-iam:9104"
+            - name: FOS_INTERNAL_TOKEN
+              value: "{{ $.Values.internalToken }}"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9100
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 9100
+---
+{{- end }}

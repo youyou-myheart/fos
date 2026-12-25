@@ -1,0 +1,42 @@
+{
+  "title": "FOS — Cloud-Native Object Storage on FStore",
+  "schemaVersion": 39,
+  "panels": [
+    {
+      "id": 1,
+      "title": "S3 Gateway QPS",
+      "type": "timeseries",
+      "targets": [{ "expr": "rate(fos_gateway_requests_total[1m])", "legendFormat": "gateway-qps" }]
+    },
+    {
+      "id": 2,
+      "title": "Data Plane Throughput (Read/Write Bytes/s)",
+      "type": "timeseries",
+      "targets": [
+        { "expr": "rate(fos_data_bytes_written_total[1m])", "legendFormat": "write-bps" },
+        { "expr": "rate(fos_data_bytes_read_total[1m])", "legendFormat": "read-bps" }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "QoS Inflight & Throttling by Priority (P0..P3)",
+      "type": "timeseries",
+      "targets": [
+        { "expr": "fos_qos_inflight_p0_critical", "legendFormat": "P0 inflight" },
+        { "expr": "fos_qos_inflight_p3_background", "legendFormat": "P3 inflight" },
+        { "expr": "rate(fos_qos_throttled_p3_background_total[1m])", "legendFormat": "P3 throttled/s" }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Small-Object Packing, GC & Rebalancer",
+      "type": "timeseries",
+      "targets": [
+        { "expr": "rate(fos_data_packed_objects_total[1m])", "legendFormat": "packed-objs/s" },
+        { "expr": "rate(fos_gc_blobs_reclaimed_total[1m])", "legendFormat": "gc-reclaimed/s" },
+        { "expr": "rate(fos_gc_packs_compacted_total[1m])", "legendFormat": "packs-compacted/s" },
+        { "expr": "fos_rebalancer_skew_percent_x100 / 100", "legendFormat": "capacity-skew-%" }
+      ]
+    }
+  ]
+}

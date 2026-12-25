@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/youyou-myheart/fos/internal/auth"
 	"github.com/youyou-myheart/fos/internal/meta"
 	"github.com/youyou-myheart/fos/internal/metrics"
 	"github.com/youyou-myheart/fos/internal/qos"
@@ -20,6 +21,8 @@ type RunSummary struct {
 	Deleted        int   `json:"deleted"`
 	PackedDeadAck  int   `json:"packed_dead_ack"`
 	DeadPackBytes  int64 `json:"dead_pack_bytes"`
+	CompactedPacks int   `json:"compacted_packs"`
+	RewrittenObjs  int   `json:"rewritten_objects"`
 	ExpiredObjects int   `json:"expired_objects"`
 	AbortedMPUs    int   `json:"aborted_mpus"`
 	Errors         int   `json:"errors"`
@@ -41,7 +44,7 @@ func New(metaURL, dataURL string) *Service {
 	return &Service{
 		metaURL: strings.TrimRight(metaURL, "/"),
 		dataURL: strings.TrimRight(dataURL, "/"),
-		client:  &http.Client{Timeout: 15 * time.Second},
+		client:  auth.NewClient(15*time.Second, nil),
 		qos:     qos.New(qos.Config{MaxConcurrent: 16, MaxBackground: 4}, reg),
 		metrics: reg,
 	}
@@ -225,6 +228,184 @@ func (s *Service) RunLifecycleOnce(ctx context.Context, now time.Time) (RunSumma
 	return summary, nil
 }
 
+// RunPackCompactionOnce finds fragmented Pack Blobs with dead bytes >= minDeadBytes,
+// copies all surviving objects into fresh blobs via fos-data under P3 QoS,
+// atomically swaps their extents in fos-meta (CAS on ETag), deletes the old
+// fragmented Pack Blob, and acks the dead-extent GC markers.
+func (s *Service) RunPackCompactionOnce(ctx context.Context, minDeadBytes int64) (RunSummary, error) {
+	if minDeadBytes <= 0 {
+		minDeadBytes = 1
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.metaURL+"/v1/gc/blobs?limit=512", nil)
+	if err != nil {
+		return RunSummary{}, err
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return RunSummary{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return RunSummary{}, fmt.Errorf("fos-meta gc list failed: %d", resp.StatusCode)
+	}
+	var payload struct {
+		Items []meta.GCBatchEntry `json:"items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return RunSummary{}, err
+	}
+
+	type packGroup struct {
+		poolID    string
+		blobID    string
+		deadBytes int64
+		gcKeys    []string
+	}
+	packs := make(map[string]*packGroup)
+	for _, it := range payload.Items {
+		if !it.Packed || it.BlobID == "" {
+			continue
+		}
+		k := it.PoolID + "/" + it.BlobID
+		pg := packs[k]
+		if pg == nil {
+			pg = &packGroup{poolID: it.PoolID, blobID: it.BlobID}
+			packs[k] = pg
+		}
+		pg.deadBytes += it.DeadBytes
+		pg.gcKeys = append(pg.gcKeys, it.GCKey)
+	}
+
+	var summary RunSummary
+	for _, pg := range packs {
+		if pg.deadBytes < minDeadBytes {
+			continue
+		}
+		// 1. Fetch all surviving objects referencing this Pack Blob.
+		lreq, _ := http.NewRequestWithContext(ctx, http.MethodGet,
+			fmt.Sprintf("%s/v1/objects-by-blob?blob_id=%s", s.metaURL, url.QueryEscape(pg.blobID)), nil)
+		lresp, lerr := s.client.Do(lreq)
+		if lerr != nil {
+			summary.Errors++
+			continue
+		}
+		var live struct {
+			Objects []meta.ObjectMeta `json:"objects"`
+		}
+		_ = json.NewDecoder(lresp.Body).Decode(&live)
+		_ = lresp.Body.Close()
+
+		// 2. Rewrite each surviving object into a fresh packed/standalone blob under P3 QoS.
+		allRewritten := true
+		for _, obj := range live.Objects {
+			release, qerr := s.qos.Acquire(ctx, qos.PriorityBackground, obj.Size)
+			if qerr != nil {
+				allRewritten = false
+				summary.Errors++
+				break
+			}
+			newExtents := make([]meta.BlobExtent, 0, len(obj.Extents))
+			okObj := true
+			for _, ext := range obj.Extents {
+				if ext.BlobID != pg.blobID {
+					newExtents = append(newExtents, ext)
+					continue
+				}
+				copyReq, _ := json.Marshal(map[string]any{
+					"source_pool":    ext.PoolID,
+					"source_blob_id": ext.BlobID,
+					"source_offset":  ext.Offset,
+					"length":         ext.Length,
+					"target_pool":    ext.PoolID,
+				})
+				creq, _ := http.NewRequestWithContext(ctx, http.MethodPost, s.dataURL+"/v1/blobs/copy", bytes.NewReader(copyReq))
+				creq.Header.Set("Content-Type", "application/json")
+				creq.Header.Set("X-Fos-Priority", "p3")
+				cresp, cerr := s.client.Do(creq)
+				if cerr != nil || cresp.StatusCode >= 300 {
+					if cresp != nil {
+						_ = cresp.Body.Close()
+					}
+					okObj = false
+					break
+				}
+				var copied struct {
+					ID     string `json:"id"`
+					PoolID string `json:"pool_id"`
+					Size   int64  `json:"size"`
+					ETag   string `json:"etag"`
+				}
+				_ = json.NewDecoder(cresp.Body).Decode(&copied)
+				_ = cresp.Body.Close()
+				newExtents = append(newExtents, meta.BlobExtent{
+					BlobID:    copied.ID,
+					ClusterID: ext.ClusterID,
+					PoolID:    copied.PoolID,
+					Offset:    0,
+					Length:    copied.Size,
+					ETag:      copied.ETag,
+				})
+			}
+			release()
+			if !okObj {
+				allRewritten = false
+				summary.Errors++
+				continue
+			}
+			rwBody, _ := json.Marshal(meta.RewriteExtentsRequest{
+				Bucket:       obj.Bucket,
+				Key:          obj.Key,
+				ExpectedETag: obj.ETag,
+				NewExtents:   newExtents,
+				StorageClass: obj.StorageClass,
+			})
+			rreq, _ := http.NewRequestWithContext(ctx, http.MethodPost, s.metaURL+"/v1/objects/rewrite-extents", bytes.NewReader(rwBody))
+			rreq.Header.Set("Content-Type", "application/json")
+			rresp, rerr := s.client.Do(rreq)
+			if rerr != nil || rresp.StatusCode != http.StatusOK {
+				if rresp != nil {
+					_ = rresp.Body.Close()
+				}
+				allRewritten = false
+				summary.Errors++
+				continue
+			}
+			_ = rresp.Body.Close()
+			summary.RewrittenObjs++
+		}
+		if !allRewritten {
+			continue
+		}
+
+		// 3. Physically delete the old fragmented Pack Blob and ack its dead GC markers!
+		delURL := fmt.Sprintf("%s/v1/blobs/%s", s.dataURL, url.PathEscape(pg.blobID))
+		if pg.poolID != "" {
+			delURL += "?pool=" + url.QueryEscape(pg.poolID)
+		}
+		dreq, _ := http.NewRequestWithContext(ctx, http.MethodDelete, delURL, nil)
+		dreq.Header.Set("X-Fos-Priority", "p3")
+		dresp, derr := s.client.Do(dreq)
+		if derr != nil {
+			summary.Errors++
+			continue
+		}
+		_ = dresp.Body.Close()
+
+		for _, gk := range pg.gcKeys {
+			ackBody, _ := json.Marshal(map[string]string{"gc_key": gk})
+			areq, _ := http.NewRequestWithContext(ctx, http.MethodPost, s.metaURL+"/v1/gc/ack", bytes.NewReader(ackBody))
+			areq.Header.Set("Content-Type", "application/json")
+			if aresp, aerr := s.client.Do(areq); aerr == nil {
+				_ = aresp.Body.Close()
+			}
+		}
+		summary.CompactedPacks++
+		summary.DeadPackBytes += pg.deadBytes
+		s.metrics.Counter("fos_gc_packs_compacted_total").Add(1)
+	}
+	return summary, nil
+}
+
 func (s *Service) StartLoop(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 10 * time.Second
@@ -279,5 +460,14 @@ func (s *Service) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(res)
 	})
-	return mux
+	mux.HandleFunc("POST /v1/compaction/run-once", func(w http.ResponseWriter, r *http.Request) {
+		res, err := s.RunPackCompactionOnce(r.Context(), 1)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(res)
+	})
+	return auth.Wrap("", mux)
 }

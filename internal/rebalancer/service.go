@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/youyou-myheart/fos/internal/auth"
 	"github.com/youyou-myheart/fos/internal/cluster"
 	"github.com/youyou-myheart/fos/internal/data"
 	"github.com/youyou-myheart/fos/internal/meta"
@@ -81,7 +82,7 @@ func New(fmasterAdminURL, adminToken string, skewThreshold float64) *Service {
 		fmasterAdminURL: strings.TrimRight(fmasterAdminURL, "/"),
 		adminToken:      adminToken,
 		skewThreshold:   skewThreshold,
-		client:          &http.Client{Timeout: 10 * time.Second},
+		client:          auth.NewClient(10*time.Second, nil),
 		qos:             qos.New(qos.Config{MaxConcurrent: 16, MaxBackground: 4}, reg),
 		metrics:         reg,
 	}
@@ -539,6 +540,30 @@ func (s *Service) migrateObject(ctx context.Context, metaURL, dataURL string, ob
 	return moved, nil
 }
 
+// StartLoop runs periodic multi-cluster telemetry scraping and (when autoExecute
+// is true) closed-loop rebalancing & cold-to-EC tiering.
+func (s *Service) StartLoop(ctx context.Context, interval time.Duration, autoExecute bool) {
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if autoExecute {
+					_, _ = s.ExecuteOnce(ctx, 16)
+				} else {
+					_, _ = s.EvaluateOnce(ctx)
+				}
+			}
+		}
+	}()
+}
+
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -575,5 +600,5 @@ func (s *Service) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(res)
 	})
-	return mux
+	return auth.Wrap("", mux)
 }

@@ -11,6 +11,7 @@ import (
 
 	"github.com/youyou-myheart/fos/internal/data"
 	"github.com/youyou-myheart/fos/internal/store"
+	"github.com/youyou-myheart/fos/pkg/storage"
 )
 
 func env(k, def string) string {
@@ -29,6 +30,23 @@ func main() {
 
 	listen := env("LISTEN_ADDR", ":9102")
 	svc := data.New(backend)
+	svc.SetPoolMounter(func(req data.PoolMountRequest) (storage.BlobStore, error) {
+		return store.OpenPool(store.PoolSpec{
+			ID:           req.ID,
+			Backend:      req.Backend,
+			FStoreMaster: req.FStoreMaster,
+			FStorePool:   req.FStorePool,
+			RouteGroup:   req.RouteGroup,
+		})
+	})
+	extraPools, err := store.OpenPoolsFromEnv()
+	if err != nil {
+		log.Fatal(err)
+	}
+	for id, be := range extraPools {
+		svc.RegisterPool(id, be)
+		defer be.Close()
+	}
 	srv := &http.Server{Addr: listen, Handler: svc.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		log.Printf("fos-data listening on %s (backend=%s)", listen, env("FOS_BACKEND", "memory"))

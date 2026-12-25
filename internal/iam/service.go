@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/youyou-myheart/fos/internal/auth"
 	"github.com/youyou-myheart/fos/internal/metrics"
 	"github.com/youyou-myheart/fos/internal/sigv4"
 	"github.com/youyou-myheart/fos/pkg/storage"
@@ -296,5 +297,5 @@ func (s *Service) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
 	})
-	return mux
+	return auth.Wrap("", mux)
 }

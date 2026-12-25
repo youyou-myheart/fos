@@ -208,6 +208,18 @@ func (r *PoolRouter) Register(poolID string, bs storage.BlobStore) {
 	}
 }
 
+func (r *PoolRouter) Unregister(poolID string) storage.BlobStore {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if poolID == "" || poolID == r.defaultPool {
+		return nil
+	}
+	prev := r.backends[poolID]
+	delete(r.backends, poolID)
+	delete(r.stats, poolID)
+	return prev
+}
+
 func (r *PoolRouter) Resolve(poolID string) (string, storage.BlobStore, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

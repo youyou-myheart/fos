@@ -3,9 +3,13 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"net/http"
 	"net/url"
@@ -13,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/youyou-myheart/fos/internal/auth"
 	"github.com/youyou-myheart/fos/internal/cluster"
 	"github.com/youyou-myheart/fos/internal/data"
 	"github.com/youyou-myheart/fos/internal/iam"
@@ -46,13 +51,18 @@ func New(cfg Config) *Service {
 		metaURL: strings.TrimRight(cfg.MetaURL, "/"),
 		dataURL: strings.TrimRight(cfg.DataURL, "/"),
 		iamURL:  strings.TrimRight(cfg.IAMURL, "/"),
-		client:  &http.Client{Timeout: 120 * time.Second, Transport: transport},
+		client:  auth.NewClient(120*time.Second, transport),
 		metrics: metrics.New("fos-gateway"),
 	}
 }
 
 func (s *Service) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqID := r.Header.Get(auth.RequestIDHeader)
+		if reqID == "" {
+			reqID = auth.NextRequestID()
+		}
+		w.Header().Set(auth.RequestIDHeader, reqID)
 		switch r.URL.Path {
 		case "/healthz":
 			_, _ = w.Write([]byte(`{"ok":true,"service":"fos-gateway"}` + "\n"))
@@ -460,24 +470,46 @@ func (s *Service) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 		priority = "p1"
 	}
 
-	info, err := s.putBlobToData(r.Context(), bodyReader, pool.ID, contentLen, pack, priority)
+	// End-to-end streaming checksum computation (CRC32C + SHA-256).
+	crcH := crc32.New(crc32.MakeTable(crc32.Castagnoli))
+	shaH := sha256.New()
+	teeReader := io.TeeReader(bodyReader, io.MultiWriter(crcH, shaH))
+
+	info, err := s.putBlobToData(r.Context(), teeReader, pool.ID, contentLen, pack, priority)
 	if err != nil {
 		writeS3Error(w, http.StatusBadGateway, "InternalError", err.Error())
 		return
 	}
+
+	var crcBytes [4]byte
+	binary.BigEndian.PutUint32(crcBytes[:], crcH.Sum32())
+	gotCRC32C := base64.StdEncoding.EncodeToString(crcBytes[:])
+	gotSHA256 := base64.StdEncoding.EncodeToString(shaH.Sum(nil))
+	if want := strings.TrimSpace(r.Header.Get("X-Amz-Checksum-Crc32c")); want != "" && want != gotCRC32C {
+		writeS3Error(w, http.StatusBadRequest, "BadDigest", "CRC32C checksum mismatch")
+		return
+	}
+	if want := strings.TrimSpace(r.Header.Get("X-Amz-Checksum-Sha256")); want != "" && want != gotSHA256 {
+		writeS3Error(w, http.StatusBadRequest, "BadDigest", "SHA256 checksum mismatch")
+		return
+	}
+
 	ct := r.Header.Get("Content-Type")
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
 	body, _ := json.Marshal(meta.PutObjectRequest{
 		Object: meta.ObjectMeta{
-			Bucket:       bucket,
-			Key:          key,
-			Size:         info.Size,
-			ETag:         info.ETag,
-			ContentType:  ct,
-			StorageClass: storageClass,
-			UserMetadata: extractUserMeta(r.Header),
+			Bucket:         bucket,
+			Key:            key,
+			Size:           info.Size,
+			ETag:           info.ETag,
+			ChecksumCRC32C: gotCRC32C,
+			ChecksumSHA256: gotSHA256,
+			RetainUntil:    r.Header.Get("X-Amz-Object-Lock-Retain-Until-Date"),
+			ContentType:    ct,
+			StorageClass:   storageClass,
+			UserMetadata:   extractUserMeta(r.Header),
 			Extents: []meta.BlobExtent{
 				{
 					BlobID:    info.ID,
@@ -509,6 +541,14 @@ func (s *Service) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 		writeS3Error(w, http.StatusPreconditionFailed, "PreconditionFailed", "At least one precondition failed")
 		return
 	}
+	if mresp.StatusCode == http.StatusInsufficientStorage {
+		writeS3Error(w, http.StatusInsufficientStorage, "QuotaExceeded", "Bucket quota exceeded")
+		return
+	}
+	if mresp.StatusCode == http.StatusForbidden {
+		writeS3Error(w, http.StatusForbidden, "AccessDenied", "Object is locked by WORM retention policy")
+		return
+	}
 	if mresp.StatusCode >= 300 {
 		writeS3Error(w, mresp.StatusCode, "InternalError", "Metadata commit failed")
 		return
@@ -516,6 +556,8 @@ func (s *Service) handlePutObject(w http.ResponseWriter, r *http.Request, bucket
 	var saved meta.ObjectMeta
 	_ = json.NewDecoder(mresp.Body).Decode(&saved)
 	w.Header().Set("ETag", `"`+info.ETag+`"`)
+	w.Header().Set("X-Amz-Checksum-Crc32c", gotCRC32C)
+	w.Header().Set("X-Amz-Checksum-Sha256", gotSHA256)
 	if saved.VersionID != "" {
 		w.Header().Set("X-Amz-Version-Id", saved.VersionID)
 	}
@@ -681,6 +723,15 @@ func (s *Service) handleGetObject(w http.ResponseWriter, r *http.Request, bucket
 	if obj.StorageClass != "" {
 		w.Header().Set("X-Amz-Storage-Class", obj.StorageClass)
 	}
+	if obj.ChecksumCRC32C != "" {
+		w.Header().Set("X-Amz-Checksum-Crc32c", obj.ChecksumCRC32C)
+	}
+	if obj.ChecksumSHA256 != "" {
+		w.Header().Set("X-Amz-Checksum-Sha256", obj.ChecksumSHA256)
+	}
+	if obj.RetainUntil != "" {
+		w.Header().Set("X-Amz-Object-Lock-Retain-Until-Date", obj.RetainUntil)
+	}
 	for k, v := range obj.UserMetadata {
 		w.Header().Set("X-Amz-Meta-"+k, v)
 	}
@@ -758,6 +809,10 @@ func (s *Service) handleDeleteObject(w http.ResponseWriter, r *http.Request, buc
 		return
 	}
 	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusForbidden {
+		writeS3Error(w, http.StatusForbidden, "AccessDenied", "Object is locked by WORM retention policy")
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 

@@ -7,8 +7,10 @@ import (
 )
 
 var (
-	ErrNotFound = errors.New("not found")
-	ErrConflict = errors.New("conflict")
+	ErrNotFound      = errors.New("not found")
+	ErrConflict      = errors.New("conflict")
+	ErrQuotaExceeded = errors.New("bucket quota exceeded")
+	ErrLocked        = errors.New("object is locked (WORM retention active)")
 )
 
 type KVEntry struct {

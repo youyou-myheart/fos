@@ -65,6 +65,37 @@ type RewriteExtentsRequest struct {
 	StorageClass string       `json:"storage_class,omitempty"`
 }
 
+func isObjectLocked(obj ObjectMeta) bool {
+	if obj.RetainUntil == "" {
+		return false
+	}
+	until, err := time.Parse(time.RFC3339, obj.RetainUntil)
+	if err != nil {
+		return false
+	}
+	return time.Now().UTC().Before(until)
+}
+
+func (s *Service) SetBucketQuota(ctx context.Context, bucket string, maxBytes, maxObjects int64) (Bucket, error) {
+	b, ok, err := s.GetBucket(ctx, bucket)
+	if err != nil {
+		return Bucket{}, err
+	}
+	if !ok {
+		return Bucket{}, storage.ErrNotFound
+	}
+	b.Quota.MaxBytes = maxBytes
+	b.Quota.MaxObjects = maxObjects
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return Bucket{}, err
+	}
+	if err := s.kv.Put(ctx, bucketPrefix+bucket, raw); err != nil {
+		return Bucket{}, err
+	}
+	return b, nil
+}
+
 func versionKey(bucket, key, versionID string) string {
 	return versionPrefix + bucket + "/" + key + "/" + versionID
 }
@@ -345,6 +376,35 @@ func (s *Service) RewriteObjectExtents(ctx context.Context, req RewriteExtentsRe
 	return obj, nil
 }
 
+// ListObjectsByBlob returns all live objects referencing a specific BlobID
+// (used by fos-gc closed-loop Pack Blob compaction).
+func (s *Service) ListObjectsByBlob(ctx context.Context, blobID string, limit int) ([]ObjectMeta, error) {
+	if limit <= 0 {
+		limit = 500
+	}
+	entries, _, err := s.kv.Scan(ctx, objectPrefix, "", 1000)
+	if err != nil {
+		return nil, err
+	}
+	var out []ObjectMeta
+	for _, e := range entries {
+		var obj ObjectMeta
+		if json.Unmarshal(e.Value, &obj) != nil || obj.IsDeleteMarker {
+			continue
+		}
+		for _, ext := range obj.Extents {
+			if ext.BlobID == blobID {
+				out = append(out, obj)
+				break
+			}
+		}
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
 // ListObjectsInPool returns objects that have at least one extent stored in poolID
 // (or matching storageClass when poolID == ""). Used by fos-rebalancer & tiering.
 func (s *Service) ListObjectsByPool(ctx context.Context, poolID, storageClass string, limit int) ([]ObjectMeta, error) {
@@ -499,6 +559,40 @@ func (s *Service) SelectPool(ctx context.Context, storageClass string, sizeBytes
 
 // registerExtensions mounts all P0/P1 & multi-cluster/pool HTTP endpoints on fos-meta.
 func (s *Service) registerExtensions(mux *http.ServeMux) {
+	// Bucket Quota
+	mux.HandleFunc("PUT /v1/buckets/{bucket}/quota", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			MaxBytes   int64 `json:"max_bytes"`
+			MaxObjects int64 `json:"max_objects"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		b, err := s.SetBucketQuota(r.Context(), r.PathValue("bucket"), body.MaxBytes, body.MaxObjects)
+		if errors.Is(err, storage.ErrNotFound) {
+			http.Error(w, "bucket not found", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, b)
+	})
+	mux.HandleFunc("GET /v1/buckets/{bucket}/quota", func(w http.ResponseWriter, r *http.Request) {
+		b, ok, err := s.GetBucket(r.Context(), r.PathValue("bucket"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !ok {
+			http.Error(w, "bucket not found", http.StatusNotFound)
+			return
+		}
+		writeJSON(w, http.StatusOK, b.Quota)
+	})
+
 	// Versioning
 	mux.HandleFunc("PUT /v1/buckets/{bucket}/versioning", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -658,6 +752,16 @@ func (s *Service) registerExtensions(mux *http.ServeMux) {
 			return
 		}
 		writeJSON(w, http.StatusOK, obj)
+	})
+	mux.HandleFunc("GET /v1/objects-by-blob", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		objs, err := s.ListObjectsByBlob(r.Context(), q.Get("blob_id"), limit)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"objects": objs})
 	})
 	mux.HandleFunc("GET /v1/objects-by-pool", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()

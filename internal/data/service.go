@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/youyou-myheart/fos/internal/auth"
 	"github.com/youyou-myheart/fos/internal/cluster"
 	"github.com/youyou-myheart/fos/internal/metrics"
 	"github.com/youyou-myheart/fos/internal/qos"
@@ -165,13 +166,22 @@ func (p *poolPacker) flushBatch(batch []*packItem) {
 	}
 }
 
+type PoolMountRequest struct {
+	ID           string `json:"id"`
+	Backend      string `json:"backend"` // "memory" | "fstore"
+	FStoreMaster string `json:"fstore_master,omitempty"`
+	FStorePool   string `json:"fstore_pool,omitempty"`
+	RouteGroup   string `json:"route_group,omitempty"`
+}
+
 // Service implements the stateless fos-data microservice backed by one or more
 // FStore Pools across multiple FStore clusters, with small-object packing and
 // 4-tier QoS priority scheduling.
 type Service struct {
-	router  *cluster.PoolRouter
-	qos     *qos.Scheduler
-	metrics *metrics.Registry
+	router      *cluster.PoolRouter
+	qos         *qos.Scheduler
+	metrics     *metrics.Registry
+	poolMounter func(PoolMountRequest) (storage.BlobStore, error)
 
 	packMu      sync.Mutex
 	packers     map[string]*poolPacker
@@ -192,6 +202,10 @@ func New(blobs storage.BlobStore) *Service {
 
 func (s *Service) RegisterPool(poolID string, bs storage.BlobStore) {
 	s.router.Register(poolID, bs)
+}
+
+func (s *Service) SetPoolMounter(fn func(PoolMountRequest) (storage.BlobStore, error)) {
+	s.poolMounter = fn
 }
 
 func (s *Service) QoS() *qos.Scheduler { return s.qos }
@@ -224,6 +238,37 @@ func (s *Service) Handler() http.Handler {
 			"pools": s.router.PoolIDs(),
 			"stats": s.router.SnapshotStats(),
 		})
+	})
+
+	// POST /v1/pools/mount — dynamically hot-mount an FStore or memory pool at runtime.
+	mux.HandleFunc("POST /v1/pools/mount", func(w http.ResponseWriter, r *http.Request) {
+		if s.poolMounter == nil {
+			http.Error(w, "dynamic pool mounting not configured", http.StatusNotImplemented)
+			return
+		}
+		var req PoolMountRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID == "" {
+			http.Error(w, "pool id required", http.StatusBadRequest)
+			return
+		}
+		bs, err := s.poolMounter(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.RegisterPool(req.ID, bs)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "pool_id": req.ID, "pools": s.router.PoolIDs()})
+	})
+
+	// DELETE /v1/pools/{id} — hot-unmount a non-default pool and release its client.
+	mux.HandleFunc("DELETE /v1/pools/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if prev := s.router.Unregister(id); prev != nil {
+			_ = prev.Close()
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
 
 	// PUT /v1/blobs?pool=<pool_id>&pack=1
@@ -504,5 +549,5 @@ func (s *Service) Handler() http.Handler {
 		s.metrics.Counter("fos_data_blobs_deleted_total").Add(1)
 		w.WriteHeader(http.StatusNoContent)
 	})
-	return mux
+	return auth.Wrap("", mux)
 }
